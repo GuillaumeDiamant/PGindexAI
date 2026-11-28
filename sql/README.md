@@ -120,13 +120,13 @@ Takes a few minutes (≈ 22,000 query iterations + `VACUUM FULL`). The phases:
 
 | Phase | What it does | Feeds detector |
 |-------|--------------|----------------|
-| 0 | Baseline queries across all tables (some on unindexed columns) | #3 (SARGable) |
-| 1–5 | Realistic search / report / join workloads (use existing indexes) | keeps some indexes "used" |
-| 6 | **Heavy DML**: mass DELETE + INSERT + UPDATE, then `VACUUM FULL`, plus a partial index on `orders(status)` (a *candidate* unused index — the phase 7 `status` filters may still use it) | #1 (unused) + #2 (fragmentation) |
-| 7 | **Repetitive B-tree SARGable queries** (`EXECUTE … USING`) to build up `pg_stat_statements.calls` above the threshold | #3 (SARGable) |
-| 8 | **Repetitive GIN/GIST queries** (`EXECUTE … USING`): `events.payload @> {…}` ×2000 (jsonb containment → **GIN**), `events.tags && ARRAY[…]` ×1500 (array overlap → **GIN**), `bookings.period @> int4range(…)` ×1500 (range containment → **GIST**) | #3 (SARGable — GIN/GIST) |
+| 1 | Baseline queries across all tables (some on unindexed columns) | #3 (SARGable) |
+| 2–6 | Realistic search / report / join workloads (use existing indexes) | keeps some indexes "used" |
+| 7 | **Heavy DML**: mass DELETE + INSERT + UPDATE, then `VACUUM FULL`, plus a partial index on `orders(status)` (a *candidate* unused index — the phase 8 `status` filters may still use it) | #1 (unused) + #2 (fragmentation) |
+| 8 | **Repetitive B-tree SARGable queries** (`EXECUTE … USING`) to build up `pg_stat_statements.calls` above the threshold | #3 (SARGable) |
+| 9 | **Repetitive GIN/GIST queries** (`EXECUTE … USING`): `events.payload @> {…}` ×2000 (jsonb containment → **GIN**), `events.tags && ARRAY[…]` ×1500 (array overlap → **GIN**), `bookings.period @> int4range(…)` ×1500 (range containment → **GIST**) | #3 (SARGable — GIN/GIST) |
 
-> **`pg_stat_statements.track = 'all'` is required for phases 7–8.** The
+> **`pg_stat_statements.track = 'all'` is required for phases 8–9.** The
 > repetitive queries run inside PL/pgSQL `DO` blocks via
 > `EXECUTE … USING`; with the default `track = 'top'`, pg_stat_statements only
 > records top-level statements — the `DO` block as a whole, **not** the
@@ -209,7 +209,7 @@ Reading it:
 - **4–5 × `DROP INDEX`** → detector #1 found the indexes never scanned. The
   five DROP candidates are `idx_items_date`, `idx_customers_email`,
   `idx_products_sku`, `idx_customers_city`, `idx_products_stock` — but the
-  phase 6 mass DML (`DELETE FROM order_items WHERE order_id < 100000`, 40 % of
+  phase 7 mass DML (`DELETE FROM order_items WHERE order_id < 100000`, 40 % of
   the rows) is a candidate for a **full index scan** on any `order_items`
   index. When the planner picks `idx_items_date` for it, that index is *used*
   and drops out of the list (verified: 3 scans / 250 004 tuples in one run →
@@ -217,14 +217,14 @@ Reading it:
   correct daemon behavior.
 - **4 × `CREATE INDEX` (B-tree)** → detector #3 found four high-frequency
   scalar filterable columns with no covering index. `orders.shipping_method`
-  and `orders.total_amount` (phase 7e) are the intended "missing index"
+  and `orders.total_amount` (phase 8e) are the intended "missing index"
   targets; `users.is_active` / `products.is_active` are legitimate
   low-selectivity booleans the detector also surfaces. (The other SARGable
   columns of the workload — `orders.status`, `products.category`, `users.role`,
   `customers.country` — already have covering indexes in the demo schema and
   are correctly *not* proposed.)
 - **2 × `CREATE INDEX` (GIN)** + **1 × `CREATE INDEX` (GIST)** → detector #3
-  found the GIN/GIST workload (phase 8) and resolved the access method from
+  found the GIN/GIST workload (phase 9) and resolved the access method from
   the **(operator, column type)** pair: `events.payload @> {…}` on **jsonb**
   → `USING gin`; `events.tags && ARRAY[…]` on **text[]** → `USING gin`;
   `bookings.period @> int4range(…)` on **int4range** → `USING gist`. The GIN
@@ -361,7 +361,7 @@ predicate can yield B-tree, GIN or GIST depending on the column it filters:
 | `?`, `?&`, `?|`, `@?` | **GIN** | — | —      |
 | `=`, `<`, `>`, `IN`, `BETWEEN`, `LIKE` (prefix) | — | — | **B-tree** |
 
-The demo feeds this with **phase 8** of the workload (see
+The demo feeds this with **phase 9** of the workload (see
 [Step 2](#step-2-run-the-workload)): `events.payload @> {…}` (jsonb, 2000
 calls), `events.tags && ARRAY[…]` (text[], 1500 calls) and
 `bookings.period @> int4range(…)` (1500 calls) — the three columns have **no
@@ -369,8 +369,8 @@ index**, so all three are proposed.
 
 ### Recipe
 
-The GIN/GIST workload is part of the standard workload (phase 8 runs
-immediately after phase 7), so the quick start already covers it:
+The GIN/GIST workload is part of the standard workload (phase 9 runs
+immediately after phase 8), so the quick start already covers it:
 
 ```bash
 psql -U postgres -v ON_ERROR_STOP=1 -f sql/demo_schema.sql
@@ -455,7 +455,7 @@ for a fast, local, no-secret test:
   (`unused_minutes: 1`, `fragmentation_pct: 50`);
 - enables the physical bloat criterion (`use_index_bloat: true`) —
   `demo_schema.sql` installs `pgstattuple` in the demo database;
-- enables GIN/GIST detection (`use_gin_gist_detection: true`) — phase 8 of the
+- enables GIN/GIST detection (`use_gin_gist_detection: true`) — phase 9 of the
   workload feeds it (jsonb / array → GIN, range → GIST);
 - disables the index-operation log file (no `/var/log` write needed).
 
