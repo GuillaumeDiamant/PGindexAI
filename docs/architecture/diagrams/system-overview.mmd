@@ -1,0 +1,85 @@
+%% =====================================================================
+%%  PGindexAI — global architecture (system overview)
+%% ---------------------------------------------------------------------
+%%  More complete than the ASCII diagram in docs/architecture/01-system-overview.md
+%%  (which only showed daemon + Laya), but intentionally kept at system level:
+%%  services, channels, policies and artifacts — no module-internal details.
+%% ---------------------------------------------------------------------
+%%  Sources:
+%%   - docs/architecture/01-system-overview.md
+%%   - docs/architecture/06-deployment.md
+%%   - README.md — "Channel security (v0.3.3 — CWE-306)"
+%% =====================================================================
+flowchart TB
+
+    subgraph HOST["Linux host · systemd deployment"]
+        direction LR
+
+        subgraph DAEMON["pgindexai.service — PGindexAI daemon (Rust)"]
+            CLI["<b>main / CLI</b><br/>config load · tracing · pool init<br/>daemon loop / one-shot run"]
+
+            subgraph CORE["Analyzer — analysis engine"]
+                D1["<b>Detector #1 · unused indexes</b><br/>pg_stat_user_indexes<br/>observation-window gate"]
+                D2["<b>Detector #2 · fragmentation</b><br/>B-tree only<br/>heuristic + pgstattuple (optional)"]
+                D3["<b>Detector #3 · SARGable</b><br/>pg_stat_statements + SQL AST<br/>resolves B-tree / GIN / GIST"]
+                ST["<b>DaemonState</b><br/>Healthy ⇄ Degraded<br/>(pg_stat_statements present?)"]
+            end
+
+            LC["<b>LayaClient</b><br/>deep_health() · decision()<br/>specialized payload per proposal"]
+            DDL["<b>DDL Engine (online)</b><br/>CREATE / REINDEX CONCURRENTLY · DROP<br/>post-DDL validation + INVALID cleanup"]
+            IW["<b>IndexLog Writer</b><br/>JSONL + rotation (10 MB × 5)"]
+        end
+
+        subgraph LAYASVC["laya.service — Laya AI decision engine (prerequisite)"]
+            LAYA["<b>laya server</b> (laya.cpp)<br/>POST /v1/systemone · GET /health<br/>model: typed-decisions"]
+        end
+
+        subgraph PGSVC["PostgreSQL 16+ — target database"]
+            EVID["<b>Evidence sources (read-only)</b><br/>pg_stat_user_indexes · pg_stat_statements<br/>pg_stats · pg_class · pg_am<br/>pgstattuple · pg_postmaster_start_time()"]
+            OBJS["<b>Managed objects</b><br/>tables + indexes<br/>DROP / REINDEX / CREATE"]
+        end
+
+        YAML[("PGindexAI.yaml<br/>~/.config/PGindexAI/ (0600)<br/>password: null")]
+        ENVK[("/etc/laya/laya.env<br/>LAYA_API_KEY (0640)")]
+        LOGF[("index_operations.log<br/>/var/log/pgindexai/")]
+        JOURNAL[("systemd journal<br/>tracing (JSON)")]
+        INST["<b>install.sh / uninstall.sh</b><br/>hardened provisioning (idempotent)"]
+    end
+
+    NOTE["<b>No-fallback policy</b><br/>Laya unreachable or invalid response ⇒<br/>all proposals SKIPPED (observation mode, no DDL)"]
+
+    %% --- daemon internal wiring ---
+    CLI -->|"analyze_cycle() → apply_proposals()"| CORE
+    LC -->|"approved · confidence ≥ min_confidence<br/>+ actions.* flag enabled"| DDL
+    DDL -->|"applied operations"| IW
+    ST -.->|"DEGRADED ⇒ detector #3 disabled"| D3
+
+    %% --- daemon ↔ PostgreSQL (single TLS connection pool) ---
+    CORE -.->|"evidence queries (SELECT)<br/>TLS rustls: chain + hostname always validated<br/>peer auth — dedicated non-superuser role pgindexai"| EVID
+    DDL ==>|"online DDL (write)"| OBJS
+
+    %% --- daemon ↔ Laya (decision channel — v0.3.3) ---
+    LC -->|"HTTP POST /v1/systemone<br/>Bearer: LAYA_API_KEY"| LAYA
+    LAYA -->|"choice + confidence"| LC
+
+    %% --- artifacts ---
+    YAML -.->|"loaded at startup"| CLI
+    IW --> LOGF
+    CLI --> JOURNAL
+    ENVK -.->|"unit EnvironmentFile → LAYA_API_KEY"| LAYA
+
+    %% --- provisioning ---
+    INST -.->|"binary + pgindexai.service"| DAEMON
+    INST -.->|"role pgindexai · pg_hba (peer map)<br/>pg_stat_statements · shared_preload_libraries"| PGSVC
+
+    %% --- policy ---
+    NOTE -.-> LC
+
+    classDef svc  fill:#f5f3ff,stroke:#6d28d9;
+    classDef db   fill:#eff6ff,stroke:#1d4ed8;
+    classDef file fill:#f0fdf4,stroke:#15803d;
+    classDef pol  fill:#fefce8,stroke:#a16207;
+    class LAYA svc;
+    class EVID,OBJS db;
+    class YAML,ENVK,LOGF,JOURNAL file;
+    class NOTE pol;
