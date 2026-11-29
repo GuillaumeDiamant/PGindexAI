@@ -1,0 +1,59 @@
+%% =====================================================================
+%%  PGindexAI — data diagram: PostgreSQL DMVs
+%%  Source: docs/architecture/02-component-diagrams.md — section 3
+%% =====================================================================
+flowchart TB
+
+    subgraph DMV["PostgreSQL DMV — Data Management Views"]
+        direction TB
+
+        subgraph V1["pg_stat_user_indexes"]
+            N1["idx_scan · idx_tup_read · idx_tup_fetch<br/>schemaname · relname (table) · indexrelname (index)<br/>pg_get_indexdef() → CREATE INDEX ... ON ... (col1, col2)<br/>pg_relation_size() → size in bytes"]
+        end
+
+        subgraph V2["pg_index"]
+            N2["indisvalid · indisprimary · indisunique (unused filters)<br/>indrelid → target table"]
+        end
+
+        subgraph V3["pg_am — NEW"]
+            N3["amname = 'btree' → fragmentation scope"]
+        end
+
+        subgraph V4["pg_stat_user_tables"]
+            N4["n_live_tup · n_dead_tup · n_mod_since_analyze<br/>relid → join with pg_class"]
+        end
+
+        subgraph V5["pg_stat_statements"]
+            N5["queryid · query (text query → parse AST sqlparser)<br/>calls · mean/max/min_exec_time · rows"]
+        end
+
+        subgraph V6["pg_indexes"]
+            N6["schemaname · tablename · indexname · indexdef<br/>source for get_existing_indexes() (SARGable filter)"]
+        end
+
+        subgraph V7["pg_class"]
+            N7["relname · relkind ('r'=table, 'i'=index)<br/>relpages::bigint · reltuples::float8 (cardinality estimate)<br/>pg_relation_size() → index size"]
+        end
+
+        subgraph V8["information_schema.columns — NEW"]
+            N8["table_schema · table_name · column_name<br/>data_type (e.g. character varying) → density bucket<br/>is_nullable (YES/NO) → filtered index decision"]
+        end
+
+        subgraph V9["pg_stats — NEW"]
+            N9["attname · null_frac::float8 → threshold 0.10 for WHERE IS NOT NULL<br/>schemaname + tablename → per table"]
+        end
+
+        subgraph V10["pg_postmaster_start_time() — NEW"]
+            N10["start of the observation window (unused-index gate)"]
+        end
+
+        subgraph V11["pg_extension"]
+            N11["extname · extversion<br/>check pg_stat_statements (DaemonState Healthy | Degraded)"]
+        end
+
+        N2 -.->|"indrelid → target table"| N7
+        N4 -.->|"relid → join"| N7
+    end
+
+    classDef dmv fill:#eff6ff,stroke:#1d4ed8;
+    class N1,N2,N3,N4,N5,N6,N7,N8,N9,N10,N11 dmv;

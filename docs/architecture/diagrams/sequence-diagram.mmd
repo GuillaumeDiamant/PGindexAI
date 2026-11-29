@@ -1,0 +1,52 @@
+%% =====================================================================
+%%  PGindexAI — sequence diagram: analysis cycle
+%%  Source: docs/architecture/02-component-diagrams.md — section 2
+%% =====================================================================
+sequenceDiagram
+    participant A as Analyzer
+    participant P as PostgreSQL
+    participant L as Laya Server
+    participant D as DDL Engine
+    participant W as Log Writer
+
+    Note over A,P: 0. Observation window gate (unused indexes)
+    A->>P: observation_window_ok()
+    P-->>A: true (uptime OK)
+    Note over A: false → unused analysis skipped
+
+    Note over A,P: 1. Unused indexes
+    A->>P: get_unused_indexes()
+    P-->>A: Vec(UnusedIndexInfo)
+
+    Note over A,P: 2. Fragmentation (btree only)
+    A->>P: get_fragmented_indexes()
+    P-->>A: Vec(FragmentationInfo)
+
+    Note over A,P: 3. SARGable (if DaemonState = Healthy)
+    A->>P: pg_stat_statements top 50
+    Note over A: parse AST (sqlparser) — Rust side
+    A->>P: get_existing_indexes()
+    A->>P: fetch_column_metadata()
+    A->>P: get_table_cardinality()
+    P-->>A: Vec(MissingSargable)
+
+    Note over A: 4. Vec(Proposal) — 3 types — naming + density
+
+    Note over A,L: 5. deep_health() — 1x per batch [NEW]
+    A->>L: POST /v1/systemone (test payload)
+    L-->>A: validated response
+    Note over A: FAILED → ALL proposals SKIPPED (no fallback)
+
+    loop 6. for each proposal
+        A->>L: 6a. POST /v1/systemone (specialized LayaPayload)
+        L-->>A: LayaResponse (choice, confidence)
+        Note over A: 6b. confidence ≥ min_confidence ? (no → skip)<br/>6c. choice applied ? (no → skip)<br/>6d. action flag enabled ? (no → skip)
+        A->>D: 6e. execute_*()
+        Note over D: CONCURRENTLY → auto-commit<br/>DROP INDEX → BEGIN/COMMIT
+        D->>P: DDL query
+        P-->>D: Ok
+        Note over D: post-DDL validation: index_valid<br/>cleanup INVALID indexes if build interrupted
+        A->>W: 6f. Log result
+    end
+
+    Note over A: 7. Vec(Proposal) applied

@@ -1,0 +1,66 @@
+%% =====================================================================
+%%  PGindexAI — project structure
+%%  Source: docs/architecture/02-component-diagrams.md — section 5
+%% =====================================================================
+flowchart TB
+
+    ROOT["<b>pgindexai/</b>"]
+
+    ROOT --> CARGO["Cargo.toml — Rust dependencies<br/>(sqlparser 0.52, rustls,<br/>tokio-postgres-rustls, deadpool-postgres)"]
+    ROOT --> LOCK["Cargo.lock — locked (binary project)"]
+    ROOT --> INST["install.sh — hardened installer<br/>PG detection (SHOW) · dedicated pgindexai role<br/>targeted pg_hba · config 0600 · systemd unit · --dry-run"]
+    ROOT --> UNINST["uninstall.sh — service, binary, config<br/>--purge (database + role + pg_hba)<br/>--clean-legacy · --dry-run"]
+    ROOT --> README["README.md"]
+
+    subgraph CFG["config/"]
+        YML["PGindexAI.yaml — configuration template<br/>(multi-schema, TLS, pool, densities, thresholds)"]
+        SVC["pgindexai.service — systemd unit (reference)"]
+    end
+    ROOT --> CFG
+
+    subgraph SQL["sql/"]
+        DEMO1["demo_schema.sql — demo schema (5 tables, 23 indexes)"]
+        DEMO2["demo_workload.sql — test workload (8 phases)"]
+    end
+    ROOT --> SQL
+
+    subgraph GH[".github/"]
+        subgraph WF["workflows/"]
+            CI["ci.yml — CI: fmt, clippy, test, shellcheck"]
+        end
+    end
+    ROOT --> GH
+
+    subgraph DOCS["docs/architecture/"]
+        D0["README.md — table of contents"]
+        D1["01-system-overview.md — overview, architecture"]
+        D2["02-component-diagrams.md — diagrams"]
+        D3["03-module-reference.md — module reference"]
+        D4["04-protocols.md — protocols"]
+        D5["05-configuration.md — configuration"]
+        D6["06-deployment.md — deployment"]
+    end
+    ROOT --> DOCS
+
+    subgraph SRC["src/"]
+        M1["main.rs — entry point, CLI, daemon/run, --dry-run"]
+        M2["analyzer.rs — analysis engine (3 detectors + Laya)"]
+        M3["state.rs — DaemonState (Healthy/Degraded)"]
+        M4["naming.rs — index naming convention (63 bytes)"]
+        M5["config.rs — YAML loading + validation + warnings"]
+        M6["ddl.rs — online DDL execution (CONCURRENTLY)"]
+        M7["index_log.rs — JSONL history + file rotation"]
+        subgraph DBM["db/"]
+            M8["mod.rs — connection pool + TLS (rustls)"]
+            M9["queries.rs — DMV queries + AST parser (sqlparser)"]
+        end
+        subgraph LAYA["laya/"]
+            M10["mod.rs — Laya HTTP client (deep_health + decision)"]
+            M11["types.rs — Laya protocol types"]
+        end
+    end
+    ROOT --> SRC
+
+    classDef dir  fill:#f5f3ff,stroke:#6d28d9;
+    classDef file fill:#f0fdf4,stroke:#15803d;
+    class CARGO,LOCK,INST,UNINST,README,YML,SVC,DEMO1,DEMO2,CI,D0,D1,D2,D3,D4,D5,D6,M1,M2,M3,M4,M5,M6,M7,M8,M9,M10,M11 file;
