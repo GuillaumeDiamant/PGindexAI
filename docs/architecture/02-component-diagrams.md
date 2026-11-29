@@ -1,6 +1,11 @@
 # 02 — Diagrams
 
+> Each diagram below has an SVG rendering in `diagrams/` (Mermaid sources: `diagrams/*.mmd`).
+> The ASCII blocks are kept as the canonical text sources.
+
 ## 1. Component diagram
+
+![Component diagram](diagrams/component-diagram.svg)
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────┐
@@ -115,6 +120,8 @@
 
 ## 2. Sequence diagram — analysis cycle
 
+![Sequence diagram — analysis cycle](diagrams/sequence-diagram.svg)
+
 ```
 ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐
 │ Analyzer │  │PostgreSQL│  │  Laya    │  │ DDL      │  │ Log      │
@@ -179,6 +186,8 @@
 
 ## 3. Data diagram
 
+![Data diagram — PostgreSQL DMVs](diagrams/data-diagram.svg)
+
 ```
 ┌───────────────────────────────────────────────────────────────────────────┐
 │                     PostgreSQL DMV (Data Management Views)                │
@@ -234,6 +243,8 @@
 ```
 
 ## 4. Decision flow
+
+![Decision flow](diagrams/decision-flow.svg)
 
 ```
    Vec<Proposal> { action, ddl, reason, confidence, table }
@@ -303,6 +314,8 @@
 ```
 
 ## 5. Project structure
+
+![Project structure](diagrams/project-structure.svg)
 
 ```
 pgindexai/

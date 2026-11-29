@@ -1,0 +1,95 @@
+%% =====================================================================
+%%  PGindexAI — component diagram
+%%  Source: docs/architecture/02-component-diagrams.md — section 1
+%% =====================================================================
+flowchart TB
+
+    subgraph BIN["pgindexai (Rust binary)"]
+
+        subgraph MAIN["main.rs"]
+            direction TB
+            CLI["<b>Cli (clap)</b> → Config (YAML)<br/>→ Pool (deadpool, size + timeout)"]
+            CHKP["check_pg_stat_statements()<br/>→ <b>DaemonState</b> (Healthy | Degraded)"]
+            LCHK["LayaClient (reqwest)<br/>→ deep_health() (test payload)"]
+            RD["<b>run_daemon()</b><br/>loop { analyze · apply · sleep }"]
+            RO["<b>run_once()</b><br/>analyze · apply · exit"]
+            CLI --> CHKP
+            CHKP --> LCHK
+            CHKP --> RD
+            CHKP --> RO
+        end
+
+        subgraph ANA["analyzer.rs"]
+            direction TB
+            AZ["<b>Analyzer</b> { pool, laya, config, daemon_state, log_writer }"]
+            AC["<b>analyze_cycle()</b>"]
+            D1["analyze_unused() → Vec&lt;Proposal&gt;<br/>gate: uptime (observation window)"]
+            D2["analyze_fragmentation() → Vec&lt;Proposal&gt;<br/>btree only"]
+            D3["analyze_missing_sargable() → Vec&lt;Proposal&gt;<br/>only if DaemonState = Healthy"]
+            S1["parse AST (sqlparser)"]
+            S2["real types + null_frac"]
+            S3["naming::generate_index_name()"]
+            S4["density per bucket → estimated size"]
+            APP["<b>apply_proposals()</b>"]
+            AP1["deep_health() FAILED<br/>⇒ ALL SKIPPED (no fallback)"]
+            AP2["Laya decision<br/>HTTP POST /v1/systemone"]
+            AP3["confidence ≥ min_confidence ?"]
+            AP4["match decision → ddl::execute_*()<br/>online: CREATE / REINDEX CONCURRENTLY<br/>DROP in transaction"]
+            AZ --> AC
+            AC --> D1
+            AC --> D2
+            AC --> D3
+            D3 --> S1 --> S2 --> S3 --> S4
+            AC --> APP
+            APP --> AP1 --> AP2 --> AP3 --> AP4
+        end
+
+        subgraph SUP["supporting modules"]
+            direction LR
+            DBQ["<b>db/queries</b><br/>observation_window_ok · get_unused · get_frag<br/>get_sargable · get_existing · index_exists<br/>get_cardinal · parse AST · column_meta<br/>type_bucket · pool TLS"]
+            DDL["<b>ddl.rs</b><br/>run_in_transaction · is_concurrent<br/>execute_create · execute_drop · execute_reindex<br/>extract_index_name · extract_schema_from"]
+            ILOG["<b>index_log.rs</b><br/>IndexOperationLog · IndexLogWriter<br/>OperationTimer · CrudOperation · VerbosityLevel"]
+            ST["<b>state.rs</b><br/>DaemonState<br/>Healthy / Degraded"]
+            NM["<b>naming.rs</b><br/>generate_index_name<br/>validate_identifier · is_simple_identifier"]
+        end
+
+        CONF["<b>config.rs</b><br/>Config { postgresql, laya, actions, thresholds,<br/>analysis (multi-schema), pg_pool, logging,<br/>index_logging, density_by_type }<br/>AnalysisConfig { schemas: Vec&lt;String&gt; }<br/>PgPoolConfig { max_size, wait_timeout_ms }<br/>DensityByTypeConfig { int4, int8, float8, varchar, text,<br/>date, timestamptz, uuid, bool, default }"]
+
+        subgraph LAC["laya/ — HTTP client"]
+            direction TB
+            LC0["<b>LayaClient</b> { client (reqwest + timeout), base_url }"]
+            LC1["deep_health() → POST /v1/systemone (real test payload)<br/>validates choice ∈ {0,1} + confidence ∈ [0,1]"]
+            LC2["decision(payload) → POST /v1/systemone"]
+            LC3["build_payload(state, criteria) → LayaPayload"]
+            LC0 --> LC1
+            LC0 --> LC2
+            LC0 --> LC3
+            LC4["LayaError { Http, Deserialize, Unreachable, InvalidResponse }<br/>LayaPayload { state, questions: ActionQuestion }<br/>LayaResponse { model, answers: ActionAnswer, usage }<br/>DecisionAction { Ignore, CreateIndex, CreateFilteredIndex,<br/>DropIndex, RebuildIndex }<br/>Proposal { action, ddl, reason, confidence, table }"]
+        end
+
+    end
+
+    LAYA["<b>Laya Server (AI)</b><br/>http://127.0.0.1:8080<br/>POST /v1/systemone"]
+    PG["<b>PostgreSQL 16</b> — pgindexai_demo<br/>pg_stat_statements · information_schema<br/>pg_stats · pg_stat_ssl (TLS check)"]
+
+    RD -->|"analyze · apply"| AZ
+    RO -->|"analyze · apply"| AZ
+    LCHK -.->|"uses"| LC0
+    CONF -.->|"config"| AZ
+    CONF -.->|"laya URL + timeout"| LC0
+    ST -.->|"Healthy ⇄ Degraded"| D3
+    DBQ -.->|"evidence queries"| D1
+    DBQ -.->|"evidence queries"| D2
+    DBQ -.->|"evidence queries"| D3
+    NM -.->|"naming"| S3
+    DDL -.->|"execute_*()"| AP4
+    ILOG -.->|"log result"| AP4
+    LC2 ==>|"HTTP POST /v1/systemone"| LAYA
+    LAYA ==>|"LayaResponse"| LC2
+    DBQ -.-> PG
+    DDL ==> PG
+
+    classDef core fill:#f5f3ff,stroke:#6d28d9;
+    classDef ext  fill:#eff6ff,stroke:#1d4ed8;
+    class AZ,AC,APP,AP1,AP2,AP3,AP4 core;
+    class LAYA,PG ext;

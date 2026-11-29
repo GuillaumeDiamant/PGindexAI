@@ -1,0 +1,41 @@
+%% =====================================================================
+%%  PGindexAI — decision flow
+%%  Source: docs/architecture/02-component-diagrams.md — section 4
+%% =====================================================================
+flowchart TD
+
+    START(["Vec&lt;Proposal&gt; { action, ddl, reason, confidence, table }"])
+    DH{"deep_health() OK ? [NEW]<br/>(real test payload,<br/>response structurally validated)"}
+    SK1["ALL proposals SKIPPED<br/>(no fallback, warn log)"]
+    EACH["for each proposal"]
+    BP["build_payload() — criteria by type<br/>POST /v1/systemone (specialized by proposal type)"]
+    LR["LayaResponse<br/>choice: 0 / 1 / 2<br/>confidence: e.g. 0.85"]
+    CONF{"confidence ≥ min_confidence ?"}
+    SK2["skip (debug log, no heuristic)"]
+    CH{"choice applied ?"}
+    SK3["skip (Ignore)"]
+    FLAG{"actions.* flag ?<br/>(create_index, drop_unused, rebuild)"}
+    SK4["skip (warn log)"]
+    DDL["Online DDL [NEW]<br/>index_exists() → skip if OK<br/>CONCURRENTLY → auto-commit<br/>DROP INDEX → BEGIN/COMMIT<br/>validation + cleanup INVALID"]
+    LOG["IndexLogWriter .log(log)<br/>stdout + JSONL file"]
+
+    START --> DH
+    DH -->|no| SK1
+    DH -->|yes| EACH
+    EACH --> BP
+    BP --> LR
+    LR --> CONF
+    CONF -->|no| SK2
+    CONF -->|yes| CH
+    CH -->|no| SK3
+    CH -->|yes| FLAG
+    FLAG -->|no| SK4
+    FLAG -->|yes| DDL
+    DDL --> LOG
+
+    classDef gate fill:#fefce8,stroke:#a16207;
+    classDef skip fill:#fef2f2,stroke:#b91c1c;
+    classDef ok   fill:#f0fdf4,stroke:#15803d;
+    class DH,CONF,CH,FLAG gate;
+    class SK1,SK2,SK3,SK4 skip;
+    class DDL,LOG ok;
