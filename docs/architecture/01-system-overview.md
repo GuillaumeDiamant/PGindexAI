@@ -77,6 +77,13 @@ PGindexAI is a **standalone daemon** that continuously monitors a PostgreSQL dat
                   └───────────────────────────────┘
 ```
 
+> **Simplified view** (Mermaid, one-glance): the four actors, the protected
+> decision channel — numbered edges follow one analysis cycle — and the
+> configuration artifacts. Full system-level detail:
+> [02 — Diagrams](02-component-diagrams.md).
+
+![Simplified architecture — daemon, TLS proxy, Laya, PostgreSQL](diagrams/architecture-simplified.svg)
+
 ## 3. Components
 
 | Component | Module | Role |

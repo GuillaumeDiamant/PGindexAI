@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   front (the TLS keypair, the SPKI pin and the Laya channel key are all
   generated with it) and offered via `apt-get install openssl` when
   missing, instead of failing mid-TLS-step on a minimal system.
+- Docs: new simplified one-glance architecture diagram
+  (`docs/architecture/diagrams/architecture-simplified.{mmd,svg}`) — the four
+  actors, the protected decision channel (numbered edges) and the
+  configuration artifacts; linked from `01-system-overview.md`.
 
 ### Fixed
 
