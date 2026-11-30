@@ -38,7 +38,8 @@
 - installs the binary to `/usr/local/bin/pgindexai`;
 - **(v0.4.0) Laya TLS proxy**: generates (or **reuses** on re-run, so the
   pin stays valid) a P-256 self-signed keypair under `/etc/laya/tls/`
-  (`key.pem` 0600 `root:<user>`, `cert.pem` 0644, SAN
+  (`key.pem` 0640 `root:<user>` — not 0600: the proxy runs as `<user>`,
+  `cert.pem` 0644, SAN
   `DNS:localhost, IP:127.0.0.1`, X.509 v3), computes the **SPKI SHA-256
   pin** of the certificate, installs `laya-tls-proxy` to
   `/usr/local/bin/` and deploys + enables `laya-tls-proxy.service`

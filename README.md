@@ -398,7 +398,7 @@ The script does the following automatically:
 | 4. Dedicated role | Creates `pgindexai` (non-superuser, **no password**); **adds** the `pg_ident` map `pgindexai_map: <your user> → pgindexai` and **prepends** the targeted line `local all pgindexai peer map=pgindexai_map` in `pg_hba.conf` |
 | 5. Compilation | `cargo test --all-targets` (only with `--test`) + `cargo build --release` |
 | 6. Installation | Binary → `/usr/local/bin/pgindexai` (+ `laya-tls-proxy` → `/usr/local/bin/laya-tls-proxy`, v0.4.0) |
-| 7. TLS proxy (v0.4.0) | Generates the P-256 keypair → `/etc/laya/tls/` (key 0600 `root:<user>`), computes the **SPKI SHA-256 pin** of the certificate, deploys the **hardened** `laya-tls-proxy.service` (127.0.0.1:8443 → 127.0.0.1:8080, `After=laya.service`) and verifies the TLS channel end-to-end |
+| 7. TLS proxy (v0.4.0) | Generates the P-256 keypair → `/etc/laya/tls/` (key 0640 `root:<user>`), computes the **SPKI SHA-256 pin** of the certificate, deploys the **hardened** `laya-tls-proxy.service` (127.0.0.1:8443 → 127.0.0.1:8080, `After=laya.service`) and verifies the TLS channel end-to-end |
 | 8. Configuration | Generates `~/.config/PGindexAI/PGindexAI.yaml` as **0600** with `password: null` (no secret), `laya.url: https://127.0.0.1:8443` + the SPKI pin (existing configs are **migrated in place**: url → https, pin + `api_key` inserted) |
 | 9. systemd service | Deploys the **hardened** unit (MemoryMax, NoNewPrivileges, …) and enables it |
 | 10. Demo | Loads the demo schema and workload, transfers ownership to `pgindexai` |
@@ -518,7 +518,7 @@ v0.4.0 closes this with a **local TLS terminator + SPKI pinning**:
 - **`laya-tls-proxy`** (second binary of the same crate) terminates TLS
   on `127.0.0.1:8443` with a self-signed **P-256** certificate
   (SAN `DNS:localhost, IP:127.0.0.1`; keypair under `/etc/laya/tls/` —
-  key `0600 root:<target user>`) and tunnels plaintext to Laya on
+  key `0640 root:<target user>`) and tunnels plaintext to Laya on
   `127.0.0.1:8080`.
 - **The daemon pins the SPKI SHA-256** of that certificate
   (`laya.tls_pinned_spki_sha256`, 64 hex chars) via a rustls

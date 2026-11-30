@@ -174,7 +174,7 @@ stop_service() {
         warn "laya-tls-proxy process running — stopping..."
         run sudo pkill -x "laya-tls-proxy" || true
     fi
-    # TLS keypair of the proxy (key 0600, cert 0644) — removed with it.
+    # TLS keypair of the proxy (key 0640, cert 0644) — removed with it.
     local laya_tls_dir="/etc/laya/tls"
     if [[ -d "$laya_tls_dir" ]]; then
         run sudo rm -rf "$laya_tls_dir"
