@@ -1526,6 +1526,14 @@ fn truncate_query(query: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Database targeted by the live tests below: overridable via
+    /// `PGINDEXAI_TEST_DB` so CI or any machine can point at another
+    /// database without a source edit; falls back to the demo database
+    /// created by `install.sh`.
+    fn test_db() -> String {
+        std::env::var("PGINDEXAI_TEST_DB").unwrap_or_else(|_| "pgindexai_demo".to_string())
+    }
+
     /// Test resolver: every unqualified name resolves to `public`. This
     /// preserves the pre-fix behavior for the parsing-focused tests below
     /// (which assert on the parsing/attribution logic, not on resolution).
@@ -1926,7 +1934,7 @@ mod tests {
 
     #[test]
     fn test_cardinality_live() {
-        // Test against the local PG (pgindexai_demo) — verifies the full path of get_table_cardinality.
+        // Test against the local PG (test_db(), default pgindexai_demo) — verifies the full path of get_table_cardinality.
         // Skipped cleanly if the demo database is not available.
         let rt = tokio::runtime::Runtime::new().unwrap();
         let pool = rt.block_on(async {
@@ -1934,7 +1942,7 @@ mod tests {
             c.host = Some("/var/run/postgresql".to_string());
             c.port = Some(5432);
             c.user = Some("postgres".to_string());
-            c.dbname = Some("pgindexai_demo".to_string());
+            c.dbname = Some(test_db());
             c.create_pool(
                 Some(deadpool_postgres::Runtime::Tokio1),
                 tokio_postgres::NoTls,
@@ -1948,7 +1956,7 @@ mod tests {
         let r = rt.block_on(async { get_table_cardinality(&pool, "public", "orders").await });
         match r {
             Ok(t) if t.reltuples > 0.0 => println!("CARDINALITY orders: {t:?}"),
-            _ => eprintln!("SKIP test_cardinality_live: no pgindexai_demo.orders data"),
+            _ => eprintln!("SKIP test_cardinality_live: no {}.orders data", test_db()),
         }
     }
 
@@ -1965,7 +1973,7 @@ mod tests {
             c.host = Some("/var/run/postgresql".to_string());
             c.port = Some(5432);
             c.user = Some("postgres".to_string());
-            c.dbname = Some("pgindexai_demo".to_string());
+            c.dbname = Some(test_db());
             c.create_pool(
                 Some(deadpool_postgres::Runtime::Tokio1),
                 tokio_postgres::NoTls,
@@ -2025,7 +2033,7 @@ mod tests {
             c.host = Some("/var/run/postgresql".to_string());
             c.port = Some(5432);
             c.user = Some("postgres".to_string());
-            c.dbname = Some("pgindexai_demo".to_string());
+            c.dbname = Some(test_db());
             c.create_pool(
                 Some(deadpool_postgres::Runtime::Tokio1),
                 tokio_postgres::NoTls,
@@ -2303,7 +2311,7 @@ mod tests {
             c.host = Some("/var/run/postgresql".to_string());
             c.port = Some(5432);
             c.user = Some("postgres".to_string());
-            c.dbname = Some("pgindexai_demo".to_string());
+            c.dbname = Some(test_db());
             c.create_pool(
                 Some(deadpool_postgres::Runtime::Tokio1),
                 tokio_postgres::NoTls,

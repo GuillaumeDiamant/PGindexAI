@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Test hygiene: the `pgindexai_demo` database name is no longer
+  duplicated across 12 test fixtures — the YAML fixtures of
+  `src/config.rs` now read a single `TEST_DB` const, and the live
+  tests of `src/db/queries.rs` read `PGINDEXAI_TEST_DB` (fallback
+  `pgindexai_demo`) so any machine can target another database
+  without a source edit. No behavior change.
+
 ## [0.4.0] - 2026-11-30
 
 ### Added

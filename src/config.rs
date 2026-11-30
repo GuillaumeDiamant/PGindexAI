@@ -701,6 +701,11 @@ pub enum ConfigError {
 mod tests {
     use super::*;
 
+    /// Database name used by the YAML fixtures below. The value is
+    /// irrelevant to these tests (they never connect), but a single const
+    /// replaces the 8 duplicated literals — change it here, not per-fixture.
+    const TEST_DB: &str = "pgindexai_demo";
+
     /// A MINIMAL config (sections `logging` / `index_logging` absent)
     /// must produce the same values as the per-field serde defaults.
     ///
@@ -711,12 +716,13 @@ mod tests {
     fn test_defaults_when_sections_absent() {
         // NB: `thresholds` is REQUIRED by design (fail-fast) — an empty
         // section also verifies the per-field serde defaults as a bonus.
-        let yaml = r#"
+        let yaml = format!(
+            r#"
 postgresql:
   host: localhost
   port: 5432
   user: pgindexai
-  database: pgindexai_demo
+  database: {TEST_DB}
   ssl_mode: disable
 laya:
   url: https://127.0.0.1:8443
@@ -725,9 +731,10 @@ actions:
   create_index: true
   drop_unused: true
   rebuild_fragmented: true
-thresholds: {}
-"#;
-        let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+thresholds: {{}}
+"#
+        );
+        let value: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
         let cfg: Config = serde_yaml::from_value(value).unwrap();
 
         assert_eq!(cfg.logging.level, "info");
@@ -758,12 +765,13 @@ thresholds: {}
     /// and produced a false warning on every startup with the shipped config.
     #[test]
     fn test_known_keys_cover_full_config() {
-        let yaml = r#"
+        let yaml = format!(
+            r#"
 postgresql:
   host: localhost
   port: 5432
   user: pgindexai
-  database: pgindexai_demo
+  database: {TEST_DB}
   ssl_mode: disable
   password: null
   ssl_root_cert: /etc/ssl/certs/pg-ca.pem
@@ -813,8 +821,9 @@ density_by_type:
   default_density: 50
   gin_size_factor: 3
   gist_size_factor: 2
-"#;
-        let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+"#
+        );
+        let value: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
         assert!(
             unknown_key_warnings(&value).is_empty(),
             "the shipped config must trigger no unknown-key warning"
@@ -858,7 +867,7 @@ postgresql:
   host: localhost
   port: 5432
   user: pgindexai
-  database: pgindexai_demo
+  database: {TEST_DB}
   ssl_mode: disable
 laya:
   url: https://127.0.0.1:8443
@@ -912,7 +921,7 @@ postgresql:
   host: localhost
   port: 5432
   user: pgindexai
-  database: pgindexai_demo
+  database: {TEST_DB}
   ssl_mode: disable
 laya:
   url: https://127.0.0.1:8443
@@ -962,7 +971,7 @@ postgresql:
   host: localhost
   port: 5432
   user: pgindexai
-  database: pgindexai_demo
+  database: {TEST_DB}
   ssl_mode: disable
 laya:
   url: https://127.0.0.1:8443
@@ -1019,7 +1028,7 @@ postgresql:
   host: localhost
   port: 5432
   user: pgindexai
-  database: pgindexai_demo
+  database: {TEST_DB}
   ssl_mode: disable
 laya:
   url: https://127.0.0.1:8443
@@ -1052,12 +1061,13 @@ thresholds:
         assert!(cfg.validate().is_ok());
 
         // Absent → None (backward compatibility)
-        let yaml = r#"
+        let yaml = format!(
+            r#"
 postgresql:
   host: localhost
   port: 5432
   user: pgindexai
-  database: pgindexai_demo
+  database: {TEST_DB}
   ssl_mode: disable
 laya:
   url: https://127.0.0.1:8443
@@ -1068,8 +1078,9 @@ actions:
   rebuild_fragmented: true
 thresholds:
   cycle_seconds: 60
-"#;
-        let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+"#
+        );
+        let value: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
         let cfg: Config = serde_yaml::from_value(value).unwrap();
         assert!(cfg.laya.api_key.is_none(), "absent key must be None");
         assert!(cfg.validate().is_ok());
@@ -1096,7 +1107,7 @@ postgresql:
   host: localhost
   port: 5432
   user: pgindexai
-  database: pgindexai_demo
+  database: {TEST_DB}
   ssl_mode: disable
 laya:
   url: {url}
