@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **install.sh**: P-256 keypair generation now uses
+  `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256`
+  instead of `genpkey -algorithm P-256`, which OpenSSL 3.0 (e.g.
+  Ubuntu 24.04) rejects with `inner_evp_generic_fetch: unsupported:
+  Algorithm (P-256 : 0)` — the v0.4.0 TLS step aborted before any key
+  material existed.
+
 ### Changed
 
 - Test hygiene: the `pgindexai_demo` database name is no longer

@@ -1301,7 +1301,13 @@ setup_tls_proxy() {
             echo -e "${CYAN}[dry-run]${NC} key 0600 root:${TARGET_USER}, cert 0644 root:root, dir 0750"
         else
             run sudo mkdir -p "$LAYA_TLS_DIR"
-            run sudo openssl genpkey -algorithm P-256 -out "${LAYA_TLS_DIR}/key.pem"
+            # OpenSSL 3.0 (Ubuntu 24.04) does NOT accept a curve name as a
+            # genpkey algorithm — `genpkey -algorithm P-256` fails with
+            # "inner_evp_generic_fetch: unsupported: Algorithm (P-256 : 0)".
+            # Select P-256 as a keygen parameter of the EC algorithm instead
+            # (works on OpenSSL 3.0+ and 3.2+ alike).
+            run sudo openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+                -out "${LAYA_TLS_DIR}/key.pem"
             # openssl defaults to an X.509 v3 certificate — required:
             # rustls/webpki reject v1/v2 end-entity certificates.
             run sudo openssl req -new -x509 \
