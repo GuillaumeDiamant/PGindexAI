@@ -6,6 +6,7 @@
 
 - **PostgreSQL 16+** (ideally with `pg_stat_statements` enabled — without it, the daemon runs in **degraded** mode)
 - **Rust toolchain** (to compile from source)
+- **OpenSSL** (TLS keypair, SPKI pin and Laya channel key are generated with it — preinstalled on Ubuntu; the installer offers `apt-get install openssl` when missing)
 - **Systemd** (for the service)
 - **Laya server** (AI engine — required **to apply DDL**; without it the daemon stays in observation mode)
 
