@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **install.sh**: the proxy TLS key is now `0640 root:<user>` instead of
+  `0600` — with 0600 only the owner (root) could read it, and
+  `laya-tls-proxy` (running as `<user>`) failed at startup with
+  `cannot read private key /etc/laya/tls/key.pem: Permission denied`
+  (exit 4, restart loop).
 - **install.sh**: P-256 keypair generation now uses
   `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256`
   instead of `genpkey -algorithm P-256`, which OpenSSL 3.0 (e.g.

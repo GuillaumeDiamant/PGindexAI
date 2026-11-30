@@ -184,7 +184,7 @@ LAYA_PORT=8080
 # proxy certificate (laya.tls_pinned_spki_sha256) — fail-closed.
 LAYA_PROXY_SERVICE_NAME="laya-tls-proxy"
 LAYA_PROXY_PORT=8443
-LAYA_TLS_DIR="/etc/laya/tls"           # self-signed P-256 keypair (cert 0644, key 0600 root:$TARGET_USER)
+LAYA_TLS_DIR="/etc/laya/tls"           # self-signed P-256 keypair (cert 0644, key 0640 root:$TARGET_USER)
 LAYA_PROXY_BIN="/usr/local/bin/laya-tls-proxy"
 LAYA_SPKI_PIN=""                       # 64-hex SPKI SHA-256 of the proxy cert — computed in
                                        # setup_tls_proxy, consumed by setup_config (laya section)
@@ -1272,7 +1272,7 @@ build_and_install() {
 
 # ─────────────────────────────────────────────
 # Step 2c (v0.4.0): TLS proxy in front of Laya
-#   - P-256 keypair → /etc/laya/tls/ (key 0600 root:$TARGET_USER)
+#   - P-256 keypair → /etc/laya/tls/ (key 0640 root:$TARGET_USER)
 #   - SPKI SHA-256 pin of the certificate (→ laya.tls_pinned_spki_sha256)
 #   - laya-tls-proxy.service (127.0.0.1:8443 → 127.0.0.1:8080)
 #   - TLS channel check (curl --cacert on the pinned certificate)
@@ -1298,7 +1298,7 @@ setup_tls_proxy() {
     else
         if $DRY_RUN; then
             echo -e "${CYAN}[dry-run]${NC} generate P-256 keypair → ${LAYA_TLS_DIR}/{key,cert}.pem (SAN: DNS:localhost, IP:127.0.0.1)"
-            echo -e "${CYAN}[dry-run]${NC} key 0600 root:${TARGET_USER}, cert 0644 root:root, dir 0750"
+            echo -e "${CYAN}[dry-run]${NC} key 0640 root:${TARGET_USER}, cert 0644 root:root, dir 0750"
         else
             run sudo mkdir -p "$LAYA_TLS_DIR"
             # OpenSSL 3.0 (Ubuntu 24.04) does NOT accept a curve name as a
@@ -1315,13 +1315,16 @@ setup_tls_proxy() {
                 -days 3650 -subj "/CN=localhost" \
                 -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
             # Key: readable by the proxy (runs as $TARGET_USER), never world.
-            run sudo chmod 0600 "${LAYA_TLS_DIR}/key.pem"
+            # 0640 — NOT 0600: the proxy runs as $TARGET_USER, not root.
+            # With 0600 only the owner (root) can read it and the proxy
+            # fails at startup with EACCES (exit 4).
+            run sudo chmod 0640 "${LAYA_TLS_DIR}/key.pem"
             run sudo chown "root:${TARGET_USER}" "${LAYA_TLS_DIR}/key.pem"
             run sudo chmod 0644 "${LAYA_TLS_DIR}/cert.pem"
             run sudo chown "root:root" "${LAYA_TLS_DIR}/cert.pem"
             run sudo chmod 0750 "$LAYA_TLS_DIR"
             run sudo chown "root:${TARGET_USER}" "$LAYA_TLS_DIR"
-            info "TLS material → ${LAYA_TLS_DIR} (key 0600 root:${TARGET_USER}, cert 0644)"
+            info "TLS material → ${LAYA_TLS_DIR} (key 0640 root:${TARGET_USER}, cert 0644)"
         fi
     fi
 

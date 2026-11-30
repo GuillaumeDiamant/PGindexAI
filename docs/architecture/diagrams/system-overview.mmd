@@ -45,7 +45,7 @@ flowchart TB
 
         YAML[("PGindexAI.yaml<br/>~/.config/PGindexAI/ (0600)<br/>password: null<br/>laya.tls_pinned_spki_sha256")]
         ENVK[("/etc/laya/laya.env<br/>LAYA_API_KEY (0640)")]
-        TLSC[("/etc/laya/tls/<br/>cert.pem (0644) + key.pem (0600)<br/>P-256 self-signed (SAN: localhost, 127.0.0.1)")]
+        TLSC[("/etc/laya/tls/<br/>cert.pem (0644) + key.pem (0640)<br/>P-256 self-signed (SAN: localhost, 127.0.0.1)")]
         LOGF[("index_operations.log<br/>/var/log/pgindexai/")]
         JOURNAL[("systemd journal<br/>tracing (JSON)")]
         INST["<b>install.sh / uninstall.sh</b><br/>hardened provisioning (idempotent)<br/>keypair + SPKI pin (v0.4.0)"]
