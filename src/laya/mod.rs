@@ -1,3 +1,4 @@
+pub mod pin;
 pub mod types;
 pub use types::*;
 
@@ -5,7 +6,12 @@ use reqwest::Client;
 use std::collections::HashMap;
 use tracing::debug;
 
-/// HTTP client to the Laya server
+/// HTTP client to the Laya server.
+///
+/// v0.4.0: the channel is **always TLS** — the daemon connects to
+/// `laya-tls-proxy` (127.0.0.1:8443) with the proxy's SPKI pinned
+/// (see [`pin`]). The bearer token (`api_key`) is kept as defense-in-depth:
+/// it authenticates the daemon to the real Laya engine behind the proxy.
 #[derive(Clone)]
 pub struct LayaClient {
     client: Client,
@@ -18,15 +24,41 @@ pub struct LayaClient {
 }
 
 impl LayaClient {
-    pub fn new(base_url: &str, timeout_secs: u64, api_key: Option<String>) -> Self {
-        Self {
-            client: Client::builder()
-                .timeout(std::time::Duration::from_secs(timeout_secs))
-                .build()
-                .expect("failed to build reqwest client"),
+    /// Build the TLS-pinned client.
+    ///
+    /// `spki_sha256_hex` is the 64-hex SPKI fingerprint of the proxy
+    /// certificate (`laya.tls_pinned_spki_sha256`). FAIL-CLOSED: without a
+    /// well-formed pin the client cannot be built at all — there is no
+    /// unencrypted, unauthenticated fallback channel in v0.4.0.
+    pub fn new(
+        base_url: &str,
+        timeout_secs: u64,
+        api_key: Option<String>,
+        spki_sha256_hex: Option<&str>,
+    ) -> Result<Self, LayaError> {
+        let pin_hex = spki_sha256_hex
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| {
+                LayaError::Config(
+                    "laya.tls_pinned_spki_sha256 is required — the Laya channel goes \
+                     through laya-tls-proxy (TLS) and the SPKI pin authenticates it"
+                        .to_string(),
+                )
+            })?;
+        let pin = pin::parse_spki_sha256_hex(pin_hex).map_err(LayaError::Config)?;
+
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(timeout_secs))
+            .use_preconfigured_tls(pin::pinned_client_config(pin))
+            .build()
+            .map_err(|e| LayaError::Config(format!("failed to build reqwest TLS client: {e}")))?;
+
+        Ok(Self {
+            client,
             base_url: base_url.to_string(),
             api_key: api_key.filter(|k| !k.trim().is_empty()),
-        }
+        })
     }
 
     /// DEEP health check: sends a real test decision payload
@@ -87,9 +119,12 @@ impl LayaClient {
         }
         let resp = request.send().await.map_err(|e| {
             if e.is_connect() {
-                LayaError::Unreachable(format!("{}: {}", self.base_url, e))
+                // Includes TLS handshake failures (pin mismatch, proxy down).
+                // The source chain surfaces the underlying rustls error,
+                // which is the actionable diagnostic for pin problems.
+                LayaError::Unreachable(format!("{}: {}", self.base_url, error_chain(&e)))
             } else {
-                LayaError::Http(format!("reqwest error: {}", e))
+                LayaError::Http(format!("reqwest error: {e}"))
             }
         })?;
 
@@ -97,7 +132,7 @@ impl LayaClient {
             let body = resp
                 .text()
                 .await
-                .map_err(|e| LayaError::Http(format!("read error: {}", e)))?;
+                .map_err(|e| LayaError::Http(format!("read error: {e}")))?;
             let response: LayaResponse =
                 serde_json::from_str(&body).map_err(|e| LayaError::Deserialize(body.clone(), e))?;
             Ok(response)
@@ -144,28 +179,71 @@ impl LayaClient {
     }
 }
 
+/// Flatten a `reqwest::Error` source chain into one diagnostic string — the
+/// last element is usually the root cause (e.g. the rustls pin-mismatch
+/// error beneath a TLS handshake failure).
+fn error_chain(e: &reqwest::Error) -> String {
+    let mut parts = Vec::new();
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cur {
+        parts.push(err.to_string());
+        cur = err.source();
+    }
+    parts.join(" → ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_rustls::server::TlsAcceptor;
 
-    /// Single-shot local HTTP responder for transport-level tests (CI has no
-    /// Laya binary): reads one request, records the `Authorization` header,
-    /// and replies either 200 (a structurally valid LayaResponse) or 401.
-    /// Returns `(base_url, handle)` — joining the handle yields the captured
-    /// Authorization header value (`None` when absent).
-    fn mock_laya(reject_401: bool) -> (String, std::thread::JoinHandle<Option<String>>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = format!("http://{}", listener.local_addr().unwrap());
-        let handle = std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            let (mut stream, _) = listener
+    /// Single-shot TLS responder for transport-level tests (CI has no Laya
+    /// binary): terminates TLS with a fresh self-signed cert (same
+    /// construction as laya-tls-proxy), reads one request, records the
+    /// `Authorization` header, and replies either 200 (a structurally valid
+    /// LayaResponse) or 401.
+    ///
+    /// Returns `(base_url, spki_pin_hex, handle)` — joining the handle
+    /// yields the captured Authorization header (`None` when absent).
+    /// The client MUST be built with `spki_pin_hex` to complete the
+    /// handshake — the transport is the real pinned path.
+    async fn mock_laya_tls(
+        reject_401: bool,
+    ) -> (String, String, tokio::task::JoinHandle<Option<String>>) {
+        let (cert, pkcs8, pin) = pin::testcert::generate();
+        let pin_hex: String = pin.iter().map(|b| format!("{b:02x}")).collect();
+        let cert_der = CertificateDer::from(cert);
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8));
+        let server_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .expect("mock TLS server config");
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind 127.0.0.1:0");
+        let addr = format!("https://{}", listener.local_addr().unwrap());
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+        let handle = tokio::spawn(async move {
+            let (tcp, _) = listener
                 .accept()
-                .unwrap_or_else(|e| panic!("mock_laya: accept failed: {e}"));
+                .await
+                .unwrap_or_else(|e| panic!("mock_laya_tls: accept failed: {e}"));
+            let mut stream = acceptor
+                .accept(tcp)
+                .await
+                .unwrap_or_else(|e| panic!("mock_laya_tls: TLS handshake failed: {e}"));
+
             let mut data: Vec<u8> = Vec::new();
             let mut buf = [0u8; 4096];
             // Read the request head (ends at \r\n\r\n)
             loop {
-                match stream.read(&mut buf) {
+                match stream.read(&mut buf).await {
                     Ok(0) => break,
                     Ok(n) => {
                         data.extend_from_slice(&buf[..n]);
@@ -173,7 +251,7 @@ mod tests {
                             break;
                         }
                     }
-                    Err(e) => panic!("mock_laya: head read failed: {e}"),
+                    Err(e) => panic!("mock_laya_tls: head read failed: {e}"),
                 }
             }
             let head = String::from_utf8_lossy(&data).to_string();
@@ -190,7 +268,7 @@ mod tests {
             // Drain the body (part of it may already be buffered)
             let mut have = data.len() - head_end;
             while have < content_length {
-                match stream.read(&mut buf) {
+                match stream.read(&mut buf).await {
                     Ok(0) => break,
                     Ok(n) => have += n,
                     Err(_) => break,
@@ -218,32 +296,34 @@ mod tests {
             );
             stream
                 .write_all(response.as_bytes())
-                .and_then(|_| stream.flush())
-                .unwrap_or_else(|e| panic!("mock_laya: response write failed: {e}"));
+                .await
+                .unwrap_or_else(|e| panic!("mock_laya_tls: response write failed: {e}"));
+            stream
+                .flush()
+                .await
+                .unwrap_or_else(|e| panic!("mock_laya_tls: flush failed: {e}"));
             auth
         });
-        (addr, handle)
+        (addr, pin_hex, handle)
     }
 
     /// CWE-306 (v0.3.3): when a key is configured, EVERY decision call must
     /// carry `Authorization: Bearer <key>` — the header the Laya engine
     /// (LAYA_API_KEY set) validates with a 401 otherwise.
-    #[test]
-    fn test_decision_sends_bearer_header() {
-        let (addr, handle) = mock_laya(false);
-        let client = LayaClient::new(&addr, 5, Some("test-key-123".to_string()));
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let resp = rt
-            .block_on(async {
-                client
-                    .decision(&LayaClient::build_payload("state", HashMap::new()))
-                    .await
-            })
+    /// v0.4.0: the call now travels the pinned TLS transport.
+    #[tokio::test]
+    async fn test_decision_sends_bearer_header() {
+        let (addr, pin_hex, handle) = mock_laya_tls(false).await;
+        let client = LayaClient::new(&addr, 5, Some("test-key-123".to_string()), Some(&pin_hex))
+            .expect("client must build with a well-formed pin");
+        let resp = client
+            .decision(&LayaClient::build_payload("state", HashMap::new()))
+            .await
             .expect("a 200 responder must yield a parsed decision");
         assert_eq!(resp.answers.action.choice, "0");
 
         let auth = handle
-            .join()
+            .await
             .unwrap()
             .expect("the Authorization header must be sent");
         assert_eq!(
@@ -255,22 +335,19 @@ mod tests {
     /// Without a configured key the daemon must not send a garbage header
     /// (pre-v0.3.3 deployments keep working — unauthenticated channel, the
     /// daemon warns at startup).
-    #[test]
-    fn test_decision_without_key_sends_no_auth_header() {
-        let (addr, handle) = mock_laya(false);
-        let client = LayaClient::new(&addr, 5, None);
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let resp = rt
-            .block_on(async {
-                client
-                    .decision(&LayaClient::build_payload("state", HashMap::new()))
-                    .await
-            })
+    #[tokio::test]
+    async fn test_decision_without_key_sends_no_auth_header() {
+        let (addr, pin_hex, handle) = mock_laya_tls(false).await;
+        let client = LayaClient::new(&addr, 5, None, Some(&pin_hex))
+            .expect("client must build with a well-formed pin");
+        let resp = client
+            .decision(&LayaClient::build_payload("state", HashMap::new()))
+            .await
             .expect("an unauthenticated channel still parses the decision");
         assert_eq!(resp.answers.action.choice, "0");
 
         assert!(
-            handle.join().unwrap().is_none(),
+            handle.await.unwrap().is_none(),
             "without a key, NO Authorization header must be sent"
         );
     }
@@ -278,23 +355,38 @@ mod tests {
     /// CWE-306 (v0.3.3): a 401 from Laya must surface as
     /// `LayaError::Unauthorized` — FAIL-CLOSED: no decision may be taken on a
     /// channel the daemon cannot authenticate.
-    #[test]
-    fn test_401_maps_to_unauthorized_fail_closed() {
-        let (addr, handle) = mock_laya(true);
-        let client = LayaClient::new(&addr, 5, Some("wrong-key".to_string()));
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let err = rt
-            .block_on(async {
-                client
-                    .decision(&LayaClient::build_payload("state", HashMap::new()))
-                    .await
-            })
+    #[tokio::test]
+    async fn test_401_maps_to_unauthorized_fail_closed() {
+        let (addr, pin_hex, handle) = mock_laya_tls(true).await;
+        let client = LayaClient::new(&addr, 5, Some("wrong-key".to_string()), Some(&pin_hex))
+            .expect("client must build with a well-formed pin");
+        let err = client
+            .decision(&LayaClient::build_payload("state", HashMap::new()))
+            .await
             .expect_err("a 401 must be an error, never a decision");
         assert!(
             matches!(err, LayaError::Unauthorized),
             "401 must map to Unauthorized (fail-closed), got: {err:?}"
         );
-        let _ = handle.join();
+        let _ = handle.await;
+    }
+
+    /// v0.4.0: the pin is MANDATORY — without it (or with a malformed one)
+    /// the client cannot be built at all. There is no plaintext fallback.
+    #[test]
+    fn test_client_requires_wellformed_pin() {
+        assert!(
+            LayaClient::new("https://127.0.0.1:8443", 5, None, None).is_err(),
+            "a missing pin must be rejected"
+        );
+        assert!(
+            LayaClient::new("https://127.0.0.1:8443", 5, None, Some("")).is_err(),
+            "a blank pin must be rejected"
+        );
+        assert!(
+            LayaClient::new("https://127.0.0.1:8443", 5, None, Some("zz")).is_err(),
+            "a malformed pin must be rejected"
+        );
     }
 
     #[test]
@@ -323,6 +415,10 @@ mod tests {
 
 #[derive(Debug, thiserror::Error)]
 pub enum LayaError {
+    /// Channel misconfiguration (missing/malformed SPKI pin, client build
+    /// failure) — a hard startup failure, not a transient condition.
+    #[error("Laya channel misconfiguration: {0}")]
+    Config(String),
     #[error("HTTP error: {0}")]
     Http(String),
     #[error("Deserialize error (body: {0}): {1}")]

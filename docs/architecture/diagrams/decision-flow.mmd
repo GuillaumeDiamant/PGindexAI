@@ -4,6 +4,7 @@
 %% =====================================================================
 flowchart TD
 
+    CHNOTE["<b>Channel (v0.4.0)</b> — laya-tls-proxy: TLS 127.0.0.1:8443 → Laya 127.0.0.1:8080<br/>SPKI SHA-256 pinned (laya.tls_pinned_spki_sha256) · Bearer LAYA_API_KEY (defense-in-depth)<br/>handshake failure / 4xx-5xx ⇒ deep_health() FAILED ⇒ ALL SKIPPED (fail-closed)"]
     START(["Vec&lt;Proposal&gt; { action, ddl, reason, confidence, table }"])
     DH{"deep_health() OK ? [NEW]<br/>(real test payload,<br/>response structurally validated)"}
     SK1["ALL proposals SKIPPED<br/>(no fallback, warn log)"]
@@ -19,6 +20,7 @@ flowchart TD
     DDL["Online DDL [NEW]<br/>index_exists() → skip if OK<br/>CONCURRENTLY → auto-commit<br/>DROP INDEX → BEGIN/COMMIT<br/>validation + cleanup INVALID"]
     LOG["IndexLogWriter .log(log)<br/>stdout + JSONL file"]
 
+    CHNOTE -.-> START
     START --> DH
     DH -->|no| SK1
     DH -->|yes| EACH
@@ -36,6 +38,8 @@ flowchart TD
     classDef gate fill:#fefce8,stroke:#a16207;
     classDef skip fill:#fef2f2,stroke:#b91c1c;
     classDef ok   fill:#f0fdf4,stroke:#15803d;
+    classDef tls  fill:#fff7ed,stroke:#c2410c;
     class DH,CONF,CH,FLAG gate;
     class SK1,SK2,SK3,SK4 skip;
     class DDL,LOG ok;
+    class CHNOTE tls;

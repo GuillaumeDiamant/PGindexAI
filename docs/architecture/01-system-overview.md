@@ -23,6 +23,14 @@
 > 13. **Proposal cap** per cycle, log rotation, **CI**
 >     (fmt / clippy / test / shellcheck), config validation with
 >     unknown-key warnings
+> 14. **Authenticated decision channel** (CWE-306, v0.3.3) — bearer token
+>     (`LAYA_API_KEY`) on every `/v1/systemone` call; `401` **fails closed**
+>     (proposal rejected, no DDL)
+> 15. **Pinned TLS channel in front of Laya** (CWE-306, v0.4.0) —
+>     `laya-tls-proxy` (TLS on `127.0.0.1:8443` → plaintext `:8080`); the
+>     daemon accepts **only the SPKI SHA-256** of the proxy certificate
+>     (`laya.tls_pinned_spki_sha256`) and fails closed on any other;
+>     `https://` + pin are mandatory at config load
 
 ## 1. Objective
 
@@ -52,13 +60,21 @@ PGindexAI is a **standalone daemon** that continuously monitors a PostgreSQL dat
 │  Cross-cutting: state.rs (Healthy/Degraded) · naming.rs (idx_<t>_<c>,    │
 │  63 bytes) · config (multi-schema, pool, densities by type)              │
 └───────────────────────────────────────────────────────────────────────────┘
-                                 │
-                       HTTP POST ▼
-                 ┌────────────────────────────┐
-                 │      Laya Server (AI)       │
-                 │   http://127.0.0.1:8080     │
-                 │   /v1/systemone             │
-                 └────────────────────────────┘
+                                  │
+                        HTTPS POST ▼
+                  ┌───────────────────────────────┐
+                  │  laya-tls-proxy (v0.4.0)       │
+                  │  TLS 127.0.0.1:8443            │
+                  │  SPKI SHA-256 pinned           │
+                  │  (fail-closed) + Bearer        │
+                  │  (defense-in-depth)            │
+                  └───────────────┬───────────────┘
+                                  │ plaintext HTTP (localhost)
+                  ┌───────────────▼───────────────┐
+                  │      Laya Server (AI)          │
+                  │    http://127.0.0.1:8080       │
+                  │    /v1/systemone               │
+                  └───────────────────────────────┘
 ```
 
 ## 3. Components
@@ -71,7 +87,9 @@ PGindexAI is a **standalone daemon** that continuously monitors a PostgreSQL dat
 | **Detector : Unused Indexes** | `src/db/queries.rs::get_unused_indexes` | Indexes never scanned **since the last restart** (`idx_scan = 0`, `idx_tup_read = 0`) + observation-window gate |
 | **Detector : Fragmentation** | `src/db/queries.rs::get_fragmented_indexes` | **B-tree indexes only**; heuristic score (dead 50 %, mod 30 %, unscanned bonus 20 %) |
 | **Detector : SARGable** | `src/db/queries.rs::get_missing_sargable_indexes` | Real AST parser (sqlparser) + real types (`format_type`) + `null_frac` (`pg_stats`) + target densities; resolves **B-tree / GIN / GIST** from (operator, type) |
-| **LayaClient** | `src/laya/mod.rs` | HTTP client — **`deep_health()`** (real test payload, validated response), `decision()`, `build_payload()` |
+| **LayaClient** | `src/laya/mod.rs` | HTTPS client (reqwest + rustls) — **`deep_health()`** (real test payload, validated response), `decision()`, `build_payload()`; sends `Authorization: Bearer <api_key>` (v0.3.3) |
+| **SPKI Pin Verifier** | `src/laya/pin.rs` | rustls `ServerCertVerifier` — accepts **only** the configured SPKI SHA-256 (`laya.tls_pinned_spki_sha256`); any other key ⇒ handshake failure ⇒ fail-closed (v0.4.0) |
+| **Laya TLS Proxy** | `src/bin/laya-tls-proxy.rs` | TLS terminator `127.0.0.1:8443` → plaintext `:8080`; serves `/etc/laya/tls/cert.pem` (P-256); **startup probe**: invalid bearer ⇒ 4xx OK, 2xx ⇒ exit 2 (fake responder), 3xx/5xx/unreachable ⇒ exit 3, TLS material ⇒ exit 4 (v0.4.0) |
 | **DDL Engine** | `src/ddl.rs` | **Online** execution: `CONCURRENTLY` in auto-commit (CREATE/REINDEX), DROP in BEGIN/COMMIT, post-DDL validation + cleanup of INVALID indexes; emits `USING gin\|gist` when the method is not B-tree |
 | **IndexLog Writer** | `src/index_log.rs` | Structured history of operations (JSON, file rotation) |
 | **Config** | `src/config.rs` | YAML loading — multi-schema, pool, densities by type, thresholds |
@@ -372,6 +390,8 @@ Structured JSONL file, by default at `/var/log/pgindexai/index_operations.log`:
 | `dirs` | Default config path | 6.x |
 | `tokio-postgres-rustls` | TLS connector for PostgreSQL | 0.14 |
 | `rustls` | TLS implementation (ring provider) | 0.23 |
+| `tokio-rustls` | TLS server for `laya-tls-proxy` (`default-features=false` — ring only) | 0.26 |
+| `ring` | Single crypto provider for the whole graph (pin verifier + proxy) | 0.17 |
 | `rustls-pemfile` | Reading the `ssl_root_cert` certificates (PEM) | 2.x |
 | `webpki-roots` | Default web PKI roots (Mozilla) | 0.26 |
 | `sqlparser` | **Real SQL parser (AST) for SARGable detection** | 0.52 |
@@ -389,5 +409,7 @@ Structured JSONL file, by default at `/var/log/pgindexai/index_operations.log`:
 | `ssl_mode ≠ disable` + unvalidatable certificate (chain or hostname) | **Connection refused** (rustls always validates chain + hostname) — no "accept-insecure" mode |
 | Unix socket host (`/…`) + `ssl_mode ≠ disable` | Explicit error at startup (TLS not possible on socket with this driver) |
 | Identifiers outside the PG catalog (schema/table/index) | Proposal **rejected** before being sent to Laya (no DDL injection) |
+| Certificate on `:8443` not matching the SPKI pin | **TLS handshake failure** (custom `ServerCertVerifier`) — all Laya calls fail, proposals **skipped** (fail-closed, v0.4.0) |
+| `laya.url` is `http://`, or `tls_pinned_spki_sha256` missing / not 64-hex | **Config load fails** with an explicit error — no plaintext fallback (v0.4.0) |
 | Unknown key in the YAML config | Loading OK + **warning** naming the ignored key |
 | Number of proposals > `max_proposals_per_cycle` | Only the first N (detector order) are sent to Laya |

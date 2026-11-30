@@ -5,9 +5,12 @@
 sequenceDiagram
     participant A as Analyzer
     participant P as PostgreSQL
+    participant X as TLS proxy (laya-tls-proxy)
     participant L as Laya Server
     participant D as DDL Engine
     participant W as Log Writer
+
+    Note over A,X: Channel (v0.4.0) — TLS on 127.0.0.1:8443, SPKI SHA-256 pinned (laya.tls_pinned_spki_sha256)<br/>any other certificate ⇒ handshake failure ⇒ fail-closed (no proposal)<br/>Bearer: LAYA_API_KEY (defense-in-depth, v0.3.3)
 
     Note over A,P: 0. Observation window gate (unused indexes)
     A->>P: observation_window_ok()
@@ -32,14 +35,18 @@ sequenceDiagram
 
     Note over A: 4. Vec(Proposal) — 3 types — naming + density
 
-    Note over A,L: 5. deep_health() — 1x per batch [NEW]
-    A->>L: POST /v1/systemone (test payload)
-    L-->>A: validated response
-    Note over A: FAILED → ALL proposals SKIPPED (no fallback)
+    Note over A,X: 5. deep_health() — 1x per batch [NEW]
+    A->>X: POST /v1/systemone (test payload)
+    X->>L: plaintext HTTP (localhost :8080)
+    L-->>X: response
+    X-->>A: validated response
+    Note over A: FAILED (incl. TLS handshake failure) → ALL proposals SKIPPED (no fallback)
 
     loop 6. for each proposal
-        A->>L: 6a. POST /v1/systemone (specialized LayaPayload)
-        L-->>A: LayaResponse (choice, confidence)
+        A->>X: 6a. POST /v1/systemone (specialized LayaPayload)
+        X->>L: plaintext HTTP (localhost :8080)
+        L-->>X: LayaResponse (choice, confidence)
+        X-->>A: LayaResponse
         Note over A: 6b. confidence ≥ min_confidence ? (no → skip)<br/>6c. choice applied ? (no → skip)<br/>6d. action flag enabled ? (no → skip)
         A->>D: 6e. execute_*()
         Note over D: CONCURRENTLY → auto-commit<br/>DROP INDEX → BEGIN/COMMIT

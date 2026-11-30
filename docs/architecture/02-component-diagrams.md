@@ -16,7 +16,7 @@
 │  │                                                                    │  │
 │  │  Cli (clap) → Config (YAML) → Pool (deadpool, size+timeout)       │  │
 │  │       → check_pg_stat_statements → DaemonState (Healthy|Degraded)  │  │
-│  │       → LayaClient (reqwest) → deep_health() (test payload)        │  │
+│  │       → LayaClient (reqwest+rustls, pinned) → deep_health() │  │
 │  │                                                                    │  │
 │  │  ┌──────────────┐   ┌──────────────┐                               │  │
 │  │  │  run_daemon()│   │   run_once() │                               │  │
@@ -83,13 +83,16 @@
 │  └───────────────────────────────────────────────────────────────────┘  │
 │                                                                          │
 │  ┌───────────────────────────────────────────────────────────────────┐  │
-│  │                     laya/ (HTTP client)                            │  │
+│  │                     laya/ (HTTPS client, SPKI pinned, v0.4.0)       │  │
 │  │                                                                    │  │
-│  │  LayaClient { client (reqwest + timeout), base_url }              │  │
+│  │  LayaClient { client (reqwest+rustls, SPKI pinned),               │  │
+│  │              base_url (https), api_key, spki_pin }                │  │
 │  │    ├── deep_health() → POST /v1/systemone (real test payload)     │  │
 │  │    │     └── valide choice ∈ {0,1} + confidence ∈ [0,1]           │  │
 │  │    ├── decision(payload) → POST /v1/systemone                     │  │
 │  │    └── build_payload(state, criteria) → LayaPayload               │  │
+│  │  pin.rs (new): SPKI ServerCertVerifier (rustls) — accepts ONLY    │  │
+│  │  the configured SPKI SHA-256 — any other key ⇒ fail-closed        │  │
 │  │                                                                    │  │
 │  │  LayaError { Http, Deserialize, Unreachable, InvalidResponse }    │  │
 │  │  LayaPayload { state, questions: ActionQuestion }                 │  │
@@ -100,12 +103,19 @@
 │  └───────────────────────────────────────────────────────────────────┘  │
 └──────────────────────────────────────────────────────────────────────────┘
                                │
-                     HTTP POST ▼
-               ┌────────────────────────────┐
-               │      Laya Server (AI)       │
-               │   http://127.0.0.1:8080     │
-               │   /v1/systemone             │
-               └────────────────────────────┘
+                     HTTPS POST ▼
+               ┌──────────────────────────────────┐
+               │   laya-tls-proxy (v0.4.0)         │
+               │   TLS 127.0.0.1:8443              │
+               │   SPKI SHA-256 pinned             │
+               │   (fail-closed)                   │
+               └────────────────┬─────────────────┘
+                                │ plaintext HTTP
+               ┌────────────────▼─────────────────┐
+               │      Laya Server (AI)             │
+               │   http://127.0.0.1:8080           │
+               │   /v1/systemone                   │
+               └──────────────────────────────────┘
                                │
                      PostgreSQL ▼
                ┌────────────────────────────┐
@@ -128,6 +138,10 @@
 │          │  │          │  │ Server   │  │ Engine   │  │ Writer   │
 └────┬─────┘  └────┬─────┘  └────┬─────┘  └────┬─────┘  └────┬─────┘
      │              │             │              │              │
+     │  Channel (v0.4.0) — every arrow "Analyzer ▶ Laya" below   │
+     │  goes through laya-tls-proxy: HTTPS 127.0.0.1:8443       │
+     │  (SPKI SHA-256 pinned, fail-closed) → plaintext HTTP      │
+     │  127.0.0.1:8080 · Bearer LAYA_API_KEY (defense-in-depth)  │
      │  0. Observation window gate (unused indexes)             │
      │─── observation_window_ok() ▶│             │              │
      │◀── true (uptime OK) ───────│             │              │
@@ -247,6 +261,12 @@
 ![Decision flow](diagrams/decision-flow.svg)
 
 ```
+   Channel (v0.4.0) — laya-tls-proxy: TLS 127.0.0.1:8443 → Laya 127.0.0.1:8080
+   SPKI SHA-256 pinned (laya.tls_pinned_spki_sha256) · Bearer LAYA_API_KEY
+   (defense-in-depth) · handshake failure / 4xx-5xx ⇒ deep_health() FAILED
+   ⇒ ALL SKIPPED (fail-closed)
+         │
+         ▼
    Vec<Proposal> { action, ddl, reason, confidence, table }
          │
          ▼
@@ -319,19 +339,24 @@
 
 ```
 pgindexai/
-├── Cargo.toml                    # Rust dependencies (sqlparser 0.52, rustls,
-│                                 # tokio-postgres-rustls, deadpool-postgres)
+├── Cargo.toml                    # Rust dependencies (sqlparser 0.52, rustls +
+│                                 # ring + tokio-rustls, tokio-postgres-rustls,
+│                                 # deadpool-postgres)
 ├── Cargo.lock                    # Locked (binary project)
 ├── install.sh                    # Hardened installer: PG detection (SHOW),
 │                                 # dedicated pgindexai role, targeted pg_hba,
-│                                 # config 0600, systemd unit, --dry-run
+│                                 # config 0600, systemd unit, --dry-run,
+│                                 # TLS keypair + SPKI pin + laya-tls-proxy (v0.4.0)
 ├── uninstall.sh                  # Uninstallation: service, binary, config,
 │                                 # --purge (database + role + pg_hba),
-│                                 # --clean-legacy, --dry-run
+│                                 # --clean-legacy, --dry-run,
+│                                 # TLS proxy unit + /etc/laya/tls (v0.4.0)
 ├── config/
 │   ├── PGindexAI.yaml              # Configuration template (multi-schema,
-│   │                             # TLS, pool, densities, thresholds)
-│   └── pgindexai.service          # systemd unit (reference)
+│   │                             # TLS, pool, densities, thresholds,
+│   │                             # laya: url https + tls_pinned_spki_sha256)
+│   ├── pgindexai.service          # systemd unit (reference)
+│   └── laya.service               # Laya unit (reference)
 ├── sql/
 │   ├── demo_schema.sql           # Demo schema (5 tables, 23 indexes)
 │   └── demo_workload.sql         # Test workload (8 phases)
@@ -358,8 +383,11 @@ pgindexai/
 │   ├── db/
 │   │   ├── mod.rs                # Connection pool + TLS (rustls)
 │   │   └── queries.rs            # DMV queries + AST parser (sqlparser)
+│   ├── bin/
+│   │   └── laya-tls-proxy.rs     # TLS terminator 127.0.0.1:8443 → 8080 (v0.4.0)
 │   └── laya/
-│       ├── mod.rs                # Laya HTTP client (deep_health + decision)
+│       ├── mod.rs                # Laya HTTPS client (deep_health + decision)
+│       ├── pin.rs                # SPKI ServerCertVerifier (rustls, ring) — v0.4.0
 │       └── types.rs              # Laya protocol types
 └── README.md
 ```

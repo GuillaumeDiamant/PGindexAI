@@ -178,6 +178,16 @@ DEMO_ETA_REF=(
 )
 LAYA_SERVICE_NAME="laya"   # Laya decision engine (REQUIRED — must be up before the database steps)
 LAYA_PORT=8080
+# v0.4.0 — TLS channel in front of Laya (fake-responder hardening):
+# laya-tls-proxy terminates TLS on 127.0.0.1:8443 and tunnels plaintext to
+# Laya on 127.0.0.1:8080. The daemon accepts ONLY the SPKI SHA-256 of the
+# proxy certificate (laya.tls_pinned_spki_sha256) — fail-closed.
+LAYA_PROXY_SERVICE_NAME="laya-tls-proxy"
+LAYA_PROXY_PORT=8443
+LAYA_TLS_DIR="/etc/laya/tls"           # self-signed P-256 keypair (cert 0644, key 0600 root:$TARGET_USER)
+LAYA_PROXY_BIN="/usr/local/bin/laya-tls-proxy"
+LAYA_SPKI_PIN=""                       # 64-hex SPKI SHA-256 of the proxy cert — computed in
+                                       # setup_tls_proxy, consumed by setup_config (laya section)
 LAYA_BACKEND="${LAYA_BACKEND:-}"   # optional override: 'cuda12' | 'vulkan' (default: auto-detect)
 PG_IDENT_MAP="pgindexai_map"  # pg_ident.conf map name (daemon OS user → pgindexai)
 PG_CONF=""
@@ -1237,6 +1247,11 @@ build_and_install() {
     run sudo cp "$repo_dir/target/release/pgindexai" "$BIN_PATH"
     run sudo chmod 755 "$BIN_PATH"
 
+    # v0.4.0: the TLS proxy in front of Laya (same cargo build — second bin).
+    step "Installing the TLS proxy → $LAYA_PROXY_BIN"
+    run sudo cp "$repo_dir/target/release/laya-tls-proxy" "$LAYA_PROXY_BIN"
+    run sudo chmod 755 "$LAYA_PROXY_BIN"
+
     step "Creating directories..."
     run mkdir -p "$PGINDEXAI_DIR" "$CONFIG_DIR"
     sudo_note "/var/log/pgindexai is a system directory — created with sudo, then chowned to '$TARGET_USER' so the daemon can write its audit log there"
@@ -1253,6 +1268,150 @@ build_and_install() {
     # is re-attributed too, otherwise the daemon cannot open it for writing.
     run sudo find /var/log/pgindexai -maxdepth 1 -user root -exec chown "$TARGET_USER" {} +
     info "Directories ready"
+}
+
+# ─────────────────────────────────────────────
+# Step 2c (v0.4.0): TLS proxy in front of Laya
+#   - P-256 keypair → /etc/laya/tls/ (key 0600 root:$TARGET_USER)
+#   - SPKI SHA-256 pin of the certificate (→ laya.tls_pinned_spki_sha256)
+#   - laya-tls-proxy.service (127.0.0.1:8443 → 127.0.0.1:8080)
+#   - TLS channel check (curl --cacert on the pinned certificate)
+# ─────────────────────────────────────────────
+# proxy_channel_up — TLS-handshake to the proxy with the VERY certificate
+# the daemon will pin, then /health tunneled to Laya. Fails if the proxy
+# is down, serves another certificate, or Laya is not answering.
+proxy_channel_up() {
+    local code
+    code="$(curl -s -m 10 --cacert "${LAYA_TLS_DIR}/cert.pem" \
+        -o /dev/null -w '%{http_code}' "https://127.0.0.1:${LAYA_PROXY_PORT}/health" 2>/dev/null)" || return 1
+    [[ "$code" == "200" ]]
+}
+
+setup_tls_proxy() {
+    step "Laya TLS proxy (v0.4.0 — SPKI-pinned channel, ${LAYA_PROXY_PORT} → ${LAYA_PORT})..."
+
+    # ── Key pair ──────────────────────────────────────────────────────
+    # Reuse the existing material (re-install): the pin in the config and
+    # the certificate must keep matching — regenerating would orphan it.
+    if [[ -f "${LAYA_TLS_DIR}/key.pem" && -f "${LAYA_TLS_DIR}/cert.pem" ]]; then
+        info "TLS material already present → ${LAYA_TLS_DIR} (reused)"
+    else
+        if $DRY_RUN; then
+            echo -e "${CYAN}[dry-run]${NC} generate P-256 keypair → ${LAYA_TLS_DIR}/{key,cert}.pem (SAN: DNS:localhost, IP:127.0.0.1)"
+            echo -e "${CYAN}[dry-run]${NC} key 0600 root:${TARGET_USER}, cert 0644 root:root, dir 0750"
+        else
+            run sudo mkdir -p "$LAYA_TLS_DIR"
+            run sudo openssl genpkey -algorithm P-256 -out "${LAYA_TLS_DIR}/key.pem"
+            # openssl defaults to an X.509 v3 certificate — required:
+            # rustls/webpki reject v1/v2 end-entity certificates.
+            run sudo openssl req -new -x509 \
+                -key "${LAYA_TLS_DIR}/key.pem" -out "${LAYA_TLS_DIR}/cert.pem" \
+                -days 3650 -subj "/CN=localhost" \
+                -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+            # Key: readable by the proxy (runs as $TARGET_USER), never world.
+            run sudo chmod 0600 "${LAYA_TLS_DIR}/key.pem"
+            run sudo chown "root:${TARGET_USER}" "${LAYA_TLS_DIR}/key.pem"
+            run sudo chmod 0644 "${LAYA_TLS_DIR}/cert.pem"
+            run sudo chown "root:root" "${LAYA_TLS_DIR}/cert.pem"
+            run sudo chmod 0750 "$LAYA_TLS_DIR"
+            run sudo chown "root:${TARGET_USER}" "$LAYA_TLS_DIR"
+            info "TLS material → ${LAYA_TLS_DIR} (key 0600 root:${TARGET_USER}, cert 0644)"
+        fi
+    fi
+
+    # ── SPKI pin (64 hex) ─────────────────────────────────────────────
+    # Same formula as the daemon (ring sha256 over the SubjectPublicKeyInfo
+    # DER, outer SEQUENCE included):
+    #   openssl x509 -noout -pubkey | openssl pkey -pubin -outform der | openssl dgst -sha256
+    if $DRY_RUN; then
+        LAYA_SPKI_PIN=""
+        echo -e "${CYAN}[dry-run]${NC} compute SPKI SHA-256 pin of the proxy certificate → config (laya.tls_pinned_spki_sha256)"
+    else
+        LAYA_SPKI_PIN="$(
+            sudo openssl x509 -in "${LAYA_TLS_DIR}/cert.pem" -noout -pubkey \
+                | openssl pkey -pubin -outform der \
+                | openssl dgst -sha256 \
+                | sed -E 's/^.*= //'
+        )"
+        if [[ ! "${LAYA_SPKI_PIN}" =~ ^[0-9a-f]{64}$ ]]; then
+            error "Cannot compute the SPKI pin of ${LAYA_TLS_DIR}/cert.pem — aborting."
+            return 1
+        fi
+        info "SPKI pin: ${LAYA_SPKI_PIN}"
+    fi
+
+    # ── systemd unit ──────────────────────────────────────────────────
+    local service_file="/etc/systemd/system/${LAYA_PROXY_SERVICE_NAME}.service"
+    local tmp
+    tmp="$(mktemp)"
+    cat > "$tmp" <<SERVICE
+[Unit]
+Description=PGindexAI — Laya TLS proxy (127.0.0.1:${LAYA_PROXY_PORT} → 127.0.0.1:${LAYA_PORT})
+After=network.target laya.service
+Wants=laya.service
+
+[Service]
+User=${TARGET_USER}
+ExecStart=${LAYA_PROXY_BIN} \\
+    --listen 127.0.0.1:${LAYA_PROXY_PORT} \\
+    --backend 127.0.0.1:${LAYA_PORT} \\
+    --cert ${LAYA_TLS_DIR}/cert.pem \\
+    --key ${LAYA_TLS_DIR}/key.pem
+# Fail-closed: at startup the proxy REJECTS a backend that accepts an
+# invalid bearer (fake responder, exit 2) and one that is unreachable
+# (exit 3) — Restart then keeps retrying until Laya is genuinely up.
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+KillSignal=SIGTERM
+
+# Hardening — the proxy writes nothing at runtime (reads /etc/laya/tls only)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
+SERVICE
+
+    if $DRY_RUN; then
+        echo -e "${CYAN}[dry-run]${NC} write $service_file (User=${TARGET_USER}, After=laya.service) + enable + start"
+        rm -f "$tmp"
+        return 0
+    fi
+    run sudo install -m 644 "$tmp" "$service_file"
+    run rm -f "$tmp"
+    run sudo systemctl daemon-reload
+    run sudo systemctl enable "$LAYA_PROXY_SERVICE_NAME"
+    run sudo systemctl restart "$LAYA_PROXY_SERVICE_NAME"
+    # The startup probe takes a moment (up to its 5 s timeout when Laya
+    # is not ready) — poll instead of assuming.
+    for _ in {1..15}; do
+        if sudo systemctl is-active --quiet "$LAYA_PROXY_SERVICE_NAME"; then
+            break
+        fi
+        sleep 1
+    done
+    if ! sudo systemctl is-active --quiet "$LAYA_PROXY_SERVICE_NAME"; then
+        error "laya-tls-proxy is not active — check: sudo journalctl -u $LAYA_PROXY_SERVICE_NAME -n 30"
+        error "(exit 2 = fake responder on :${LAYA_PORT}, exit 3 = Laya unreachable, exit 4 = TLS material)"
+        return 1
+    fi
+    # TLS channel end-to-end: the proxy must serve the pinned certificate
+    # and tunnel to Laya (/health is open on Laya).
+    if proxy_channel_up; then
+        info "TLS channel OK (https://127.0.0.1:${LAYA_PROXY_PORT}/health → 200, pinned certificate served)"
+    else
+        error "TLS channel check FAILED — the proxy is up but the pinned channel is not answering."
+        error "Check: sudo journalctl -u $LAYA_PROXY_SERVICE_NAME -n 30 && sudo journalctl -u ${LAYA_SERVICE_NAME} -n 30"
+        return 1
+    fi
+    return 0
 }
 
 # ─────────────────────────────────────────────
@@ -1275,30 +1434,43 @@ setup_config() {
                 run sed -i -E "s|^([[:space:]]*)password:.*|\1password: null   # peer auth (local socket) — set a value only for remote TCP with scram|" "$CONFIG_FILE"
                 info "Configuration migrated: 'password' → null (peer auth)"
             fi
-            # CWE-306 (v0.3.3): configs from before this fix have no
-            # laya.api_key — add it right after the 'url:' line of the
-            # laya: section so the daemon authenticates its decision
-            # calls. 'null' when there is no key (pre-existing Laya
-            # service without LAYA_API_KEY): explicit, and never an
-            # empty string (the daemon validation rejects that).
-            if grep -Eq "^[[:space:]]*api_key:" "$CONFIG_FILE"; then
-                info "Configuration kept (laya.api_key already present)"
+            # v0.4.0 — TLS channel migration (+ v0.3.3 api_key carry-over):
+            # the daemon now talks to Laya through the SPKI-pinned TLS
+            # proxy. Three possible fixes, applied in ONE awk pass after
+            # the 'url:' line of the laya: section:
+            #   1. url http://… → https://127.0.0.1:8443
+            #   2. insert tls_pinned_spki_sha256 (when absent)
+            #   3. insert api_key (when absent — 'null' = explicit
+            #      opt-out, never an empty string: the daemon rejects it)
+            local needs_url=0 needs_pin=0 needs_key=0
+            if grep -Eq "^[[:space:]]*url:[[:space:]]*\"?http://" "$CONFIG_FILE"; then needs_url=1; fi
+            if ! grep -Eq "^[[:space:]]*tls_pinned_spki_sha256:" "$CONFIG_FILE"; then needs_pin=1; fi
+            if ! grep -Eq "^[[:space:]]*api_key:" "$CONFIG_FILE"; then needs_key=1; fi
+            if [[ $needs_url -eq 0 && $needs_pin -eq 0 && $needs_key -eq 0 ]]; then
+                info "Configuration kept (laya channel already migrated)"
             elif ! grep -Eq "^[[:space:]]*url:" "$CONFIG_FILE"; then
-                warn "laya.api_key not added: no 'url:' line in $CONFIG_FILE —"
-                warn "add 'api_key: <token>' (or null) under the laya: section manually."
+                warn "laya channel not migrated: no 'url:' line in $CONFIG_FILE —"
+                warn "set 'url: \"https://127.0.0.1:8443\"' + 'tls_pinned_spki_sha256: <64-hex>' under laya: manually."
             elif $DRY_RUN; then
-                echo -e "${CYAN}[dry-run]${NC} add laya.api_key to $CONFIG_FILE (after the 'url:' line of the laya: section)"
+                echo -e "${CYAN}[dry-run]${NC} migrate the laya: section of $CONFIG_FILE (url → https://127.0.0.1:${LAYA_PROXY_PORT}, + tls_pinned_spki_sha256, + api_key)"
             else
                 local cfg_tmp
                 cfg_tmp="$(mktemp)"
-                awk -v key="${LAYA_API_KEY:-}" '
+                awk -v pin="${LAYA_SPKI_PIN}" -v key="${LAYA_API_KEY:-}" \
+                    -v addpin="$needs_pin" -v addkey="$needs_key" \
+                    -v fixurl="$needs_url" -v proxyport="${LAYA_PROXY_PORT}" '
                     /^[[:space:]]*laya:[[:space:]]*$/ { in_laya = 1 }
                     in_laya && /^[[:space:]]+url:/ {
+                        if (fixurl == "1")
+                            sub(/http:\/\/[A-Za-z0-9.]+:[0-9]+/, "https://127.0.0.1:" proxyport)
                         print
-                        if (key != "") {
-                            print "  api_key: \"" key "\"   # must equal LAYA_API_KEY of the Laya service (/etc/laya/laya.env)"
-                        } else {
-                            print "  api_key: null   # UNAUTHENTICATED channel — set LAYA_API_KEY on the Laya service, then the same value here"
+                        if (addpin == "1" && pin != "")
+                            print "  tls_pinned_spki_sha256: \"" pin "\"   # SPKI SHA-256 of the proxy certificate (/etc/laya/tls/cert.pem) — the daemon rejects any other certificate"
+                        if (addkey == "1") {
+                            if (key != "")
+                                print "  api_key: \"" key "\"   # must equal LAYA_API_KEY of the Laya service (/etc/laya/laya.env)"
+                            else
+                                print "  api_key: null   # UNAUTHENTICATED channel — set LAYA_API_KEY on the Laya service, then the same value here"
                         }
                         in_laya = 0
                         next
@@ -1309,7 +1481,11 @@ setup_config() {
                 # owned by the target user — the inode must survive.
                 cat "$cfg_tmp" > "$CONFIG_FILE"
                 rm -f "$cfg_tmp"
-                info "Configuration migrated: laya.api_key added"
+                # A pin line may predate the current certificate (key lost
+                # and regenerated) — normalize it to the pin actually
+                # served now. No-op when the value already matches.
+                run sed -i -E "s|^([[:space:]]*)tls_pinned_spki_sha256:.*|\1tls_pinned_spki_sha256: \"${LAYA_SPKI_PIN}\"   # SPKI SHA-256 of the proxy certificate (/etc/laya/tls/cert.pem) — the daemon rejects any other certificate|" "$CONFIG_FILE"
+                info "Configuration migrated: laya channel → https://127.0.0.1:${LAYA_PROXY_PORT} + SPKI pin + api_key"
             fi
             return
         fi
@@ -1340,6 +1516,18 @@ setup_config() {
         warn "Custom mode: 'rebuild_fragmented' will be set to false (REINDEX requires table ownership)."
     fi
 
+    # v0.4.0 — SPKI pin: setup_tls_proxy computed it from the proxy
+    # certificate (/etc/laya/tls/cert.pem). The daemon accepts ONLY that
+    # certificate on the laya channel (fail-closed); a missing or malformed
+    # pin makes the config load fail — so 'null' is never written on a real
+    # run (it can only happen in --dry-run, where nothing is started).
+    local laya_spki_line
+    if [[ -n "${LAYA_SPKI_PIN}" ]]; then
+        laya_spki_line="\"${LAYA_SPKI_PIN}\"   # SPKI SHA-256 of the proxy certificate (/etc/laya/tls/cert.pem) — the daemon rejects any other certificate"
+    else
+        laya_spki_line="null   # REQUIRED by v0.4.0 — re-run the installer (setup_tls_proxy) to generate the proxy keypair and this pin"
+    fi
+
     # Laya channel auth (CWE-306, v0.3.3): setup_laya_service generated or
     # reused LAYA_API_KEY (persisted in /etc/laya/laya.env, loaded by the
     # Laya unit via EnvironmentFile). The SAME value goes here, so every
@@ -1357,7 +1545,7 @@ setup_config() {
     run mkdir -p "$CONFIG_DIR"
 
     if $DRY_RUN; then
-        echo -e "${CYAN}[dry-run]${NC} write $CONFIG_FILE (password: null — peer auth, ssl_mode: $ssl_mode, laya.api_key: ${LAYA_API_KEY:+set}${LAYA_API_KEY:-null})"
+        echo -e "${CYAN}[dry-run]${NC} write $CONFIG_FILE (password: null — peer auth, ssl_mode: $ssl_mode, laya.url: https://127.0.0.1:${LAYA_PROXY_PORT}, laya.tls_pinned_spki_sha256: ${LAYA_SPKI_PIN:+set}${LAYA_SPKI_PIN:-<computed at a real run>}, laya.api_key: ${LAYA_API_KEY:+set}${LAYA_API_KEY:-null})"
     else
         cat > "$CONFIG_FILE" <<EOF
 # Configuration of the PGindexAI daemon
@@ -1373,8 +1561,12 @@ postgresql:
   ssl_mode: "${ssl_mode}"
   # ssl_root_cert: "/etc/ssl/certs/your-ca.pem"   # Self-signed CA (TCP only: verify-ca/verify-full)
 laya:
-  url: "http://127.0.0.1:8080"
+  # v0.4.0: HTTPS through the local TLS proxy (laya-tls-proxy on
+  # 127.0.0.1:8443, see install.sh) — a plain http:// URL is rejected
+  # at config load (no plaintext fallback).
+  url: "https://127.0.0.1:8443"
   timeout_seconds: 30
+  tls_pinned_spki_sha256: ${laya_spki_line}
   ${laya_api_key_line}
 
 # Control of DDL actions — set to false to disable an action
@@ -2206,6 +2398,8 @@ verify() {
     fi
     echo "  Service    : systemctl status $SERVICE_NAME"
     echo "  Laya       : systemctl status $LAYA_SERVICE_NAME  (decision engine — prerequisite, up before the DB steps)"
+    echo "  TLS proxy  : systemctl status $LAYA_PROXY_SERVICE_NAME  (v0.4.0 — pinned channel :${LAYA_PROXY_PORT} → :${LAYA_PORT})"
+    echo "  SPKI pin   : ${LAYA_SPKI_PIN:-<dry-run — computed at a real run>}"
     echo "  Daemon     : journalctl -u $SERVICE_NAME -f"
     echo ""
     echo "  Useful commands:"
@@ -2254,6 +2448,10 @@ main() {
     setup_postgresql
     echo ""
     build_and_install
+    echo ""
+    # v0.4.0: the pinned TLS channel must exist BEFORE the config is
+    # written (the pin computed here is the one the config will carry).
+    setup_tls_proxy
     echo ""
     setup_config
     echo ""

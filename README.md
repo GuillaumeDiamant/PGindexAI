@@ -23,6 +23,7 @@ PGindexAI continuously monitors your PostgreSQL databases, detects unused and fr
 12. **Hardened installer** `install.sh` (no `eval`, targeted pg_hba (peer), `shared_preload_libraries` merge, 0600 config with no secret by default, hardened systemd unit) + **`--dry-run`** mode + idempotent **`uninstall.sh`** (`--purge`, `--clean-legacy`)
 13. **Proposal cap** per cycle (`max_proposals_per_cycle`), audit log rotation (0640, loud failures), config validation with unknown-key warnings, **CI** (fmt / clippy `-D warnings` / test / shellcheck)
 14. **Authenticated decision channel** (CWE-306, v0.3.3) — a bearer token (`LAYA_API_KEY`) is sent on every `/v1/systemone` call; a `401` **fails closed** (proposal rejected, no DDL); `api_key: null` = explicit opt-out (unauthenticated channel, loud startup warning). The key is generated once at install (`openssl rand -hex 32`) into `/etc/laya/laya.env` (0640 `root:<user>`)
+15. **Pinned TLS channel in front of Laya** (CWE-306, v0.4.0) — `laya-tls-proxy` terminates TLS on `127.0.0.1:8443` (self-signed P-256, keypair under `/etc/laya/tls/`) and tunnels plaintext to `127.0.0.1:8080`; the daemon accepts **only the SPKI SHA-256** of that certificate (`laya.tls_pinned_spki_sha256`) and **fails closed** on any other; `https://` + pin are mandatory at config load (no plaintext fallback); at startup the probe-rejects-an-invalid-bearer check **aborts the proxy (exit 2) if a fake responder occupies the backend port**
 
 ---
 
@@ -265,11 +266,15 @@ postgresql:
   # ssl_root_cert: ""           # PEM of a self-signed CA (verify-ca / verify-full)
 
 laya:
-  url: "http://127.0.0.1:8080"
+  url: "https://127.0.0.1:8443"   # v0.4.0: through the pinned TLS proxy — http:// is rejected
   timeout_seconds: 30
-  api_key: null             # Bearer token for the decision channel (CWE-306) — must equal
-                            # LAYA_API_KEY of the Laya service (/etc/laya/laya.env). null =
-                            # unauthenticated channel (the daemon warns at startup)
+  tls_pinned_spki_sha256: "…"     # SPKI SHA-256 (64 hex) of the proxy certificate — the daemon
+                                  # rejects any other certificate (fail-closed). install.sh
+                                  # computes it from /etc/laya/tls/cert.pem
+  api_key: null                   # Bearer token for the decision channel (CWE-306, defense-
+                                  # in-depth) — must equal LAYA_API_KEY of the Laya service
+                                  # (/etc/laya/laya.env). null = unauthenticated channel
+                                  # (the daemon warns at startup)
 
 # DDL action control
 actions:
@@ -392,10 +397,11 @@ The script does the following automatically:
 | 3. PostgreSQL | Detection via `SHOW config_file/hba_file/ssl`; **merges** `pg_stat_statements` into `shared_preload_libraries` (never overwrites); restarts if needed |
 | 4. Dedicated role | Creates `pgindexai` (non-superuser, **no password**); **adds** the `pg_ident` map `pgindexai_map: <your user> → pgindexai` and **prepends** the targeted line `local all pgindexai peer map=pgindexai_map` in `pg_hba.conf` |
 | 5. Compilation | `cargo test --all-targets` (only with `--test`) + `cargo build --release` |
-| 6. Installation | Binary → `/usr/local/bin/pgindexai` |
-| 7. Configuration | Generates `~/.config/PGindexAI/PGindexAI.yaml` as **0600** with `password: null` (no secret) |
-| 8. systemd service | Deploys the **hardened** unit (MemoryMax, NoNewPrivileges, …) and enables it |
-| 9. Demo | Loads the demo schema and workload, transfers ownership to `pgindexai` |
+| 6. Installation | Binary → `/usr/local/bin/pgindexai` (+ `laya-tls-proxy` → `/usr/local/bin/laya-tls-proxy`, v0.4.0) |
+| 7. TLS proxy (v0.4.0) | Generates the P-256 keypair → `/etc/laya/tls/` (key 0600 `root:<user>`), computes the **SPKI SHA-256 pin** of the certificate, deploys the **hardened** `laya-tls-proxy.service` (127.0.0.1:8443 → 127.0.0.1:8080, `After=laya.service`) and verifies the TLS channel end-to-end |
+| 8. Configuration | Generates `~/.config/PGindexAI/PGindexAI.yaml` as **0600** with `password: null` (no secret), `laya.url: https://127.0.0.1:8443` + the SPKI pin (existing configs are **migrated in place**: url → https, pin + `api_key` inserted) |
+| 9. systemd service | Deploys the **hardened** unit (MemoryMax, NoNewPrivileges, …) and enables it |
+| 10. Demo | Loads the demo schema and workload, transfers ownership to `pgindexai` |
 
 ### 1. PostgreSQL (manual)
 
@@ -478,23 +484,22 @@ hf download convaiinnovations/laya-typed-decisions \
 > and valid, the daemon stays in **observation mode** (proposals only, no
 > DDL), so it never decides on its own.
 
-#### Channel security (v0.3.3 — CWE-306)
+#### Channel security (v0.3.3 bearer token → v0.4.0 TLS + SPKI pinning)
 
 The decision channel (`127.0.0.1:8080`) is a **plaintext HTTP endpoint on
-localhost** — laya.cpp has no TLS and no Unix socket. Before v0.3.3 it was
-also **unauthenticated**: any local user could occupy port 8080 before Laya
-started (or simply answer on it) and impersonate the engine, approving
-DROP/CREATE proposals that the daemon then executes with its PostgreSQL
-privileges.
+localhost** — laya.cpp has no TLS and no Unix socket, and it is 100 %
+external (laya.cpp MIT + Hugging Face model), so the hardening lives on
+**our** side of the channel. Two distinct threats were closed in turn:
 
-v0.3.3 closes this with the **native laya.cpp bearer token**
+**v0.3.3 (CWE-306) — the unauthenticated channel.** Any local process
+could call the engine. Closed with the **native laya.cpp bearer token**
 (`LAYA_API_KEY`, verified by laya.cpp on `/v1/systemone`, `/predict`,
 `/v1/models`; `/health` stays open by design):
 
-- **One 256-bit key** (`openssl rand -hex 32`) generated at install, stored
-  in `/etc/laya/laya.env` — `0640 root:<service user>` (the service user
-  must read it; other local users must not) — and loaded by the Laya unit
-  via `EnvironmentFile=-/etc/laya/laya.env`.
+- **One 256-bit key** (`openssl rand -hex 32`) generated at install,
+  stored in `/etc/laya/laya.env` — `0640 root:<service user>` (the
+  service user must read it; other local users must not) — and loaded by
+  the Laya unit via `EnvironmentFile=-/etc/laya/laya.env`.
 - **Same key in the daemon config** (`laya.api_key`); every decision call
   carries `Authorization: Bearer <key>`.
 - **401 ⇒ fail-closed**: the proposal is rejected (no DDL) and the daemon
@@ -504,14 +509,43 @@ v0.3.3 closes this with the **native laya.cpp bearer token**
   unauthenticated channel for pre-v0.3.3 deployments — the daemon warns at
   startup. An **empty string** is rejected by config validation.
 
-> **Residual risk (documented, by choice).** The token authenticates the
-> *channel*, not the *process*: a local user who can bind port 8080 before
-> Laya starts can still run a fake responder — the token does not stop it
-> from accepting any token, and the daemon cannot tell a fake 200 from a
-> real one. The hardening path is TLS (a `stunnel`/reverse-proxy in front
-> of Laya with the daemon pinning the certificate) — deliberately **not**
-> in scope for v0.3.3, where the threat model is "unauthenticated local
-> HTTP", not "malicious local user who controls the port".
+**v0.4.0 (CWE-306) — the fake responder on port 8080.** The token
+authenticated the *channel*, not the *process*: a local user who could
+bind 8080 before Laya starts could still run a fake responder that
+accepts any token — the daemon could not tell a fake 200 from a real one.
+v0.4.0 closes this with a **local TLS terminator + SPKI pinning**:
+
+- **`laya-tls-proxy`** (second binary of the same crate) terminates TLS
+  on `127.0.0.1:8443` with a self-signed **P-256** certificate
+  (SAN `DNS:localhost, IP:127.0.0.1`; keypair under `/etc/laya/tls/` —
+  key `0600 root:<target user>`) and tunnels plaintext to Laya on
+  `127.0.0.1:8080`.
+- **The daemon pins the SPKI SHA-256** of that certificate
+  (`laya.tls_pinned_spki_sha256`, 64 hex chars) via a rustls
+  `ServerCertVerifier` — the *key* is the trust anchor (CA/name checks
+  are not). Any other certificate ⇒ handshake failure ⇒ fail-closed.
+- **Fail-fast configuration**: `laya.url` must be `https://` **and** the
+  pin is mandatory — a plaintext fallback is rejected at config load.
+- **Fake-responder probe at proxy startup**: the proxy POSTs an *invalid*
+  bearer to the backend's `/v1/systemone`. A real Laya rejects it (4xx)
+  ⇒ the proxy starts. A responder that *accepts* an invalid token (2xx)
+  ⇒ **exit 2** (fake responder detected). Unreachable/3xx/5xx backend ⇒
+  **exit 3**. The bearer token stays as defense-in-depth on top of the
+  pinned key.
+- **`install.sh`** generates the keypair, computes the pin
+  (`openssl x509 -noout -pubkey | openssl pkey -pubin -outform der |
+  openssl dgst -sha256`), installs `laya-tls-proxy.service`
+  (`After=laya.service`) and writes both the `https://` URL and the pin
+  into the daemon config (existing configs are migrated in place).
+  `uninstall.sh` removes the unit, the keypair and the binary.
+
+> **Attack model (now addressed).** Any local user can bind 8080 before
+> Laya starts. Pinning rejects impersonation of the *channel* (a proxy
+> serving any other key fails the daemon's handshake); the startup probe
+> detects impersonation of the *backend* (a fake responder that accepts
+> the invalid probe token aborts the proxy). A process that races the
+> proxy for 8443 with a *different* key is rejected by the pin by
+> construction — the daemon never connects to it.
 
 ### 3. PGindexAI
 

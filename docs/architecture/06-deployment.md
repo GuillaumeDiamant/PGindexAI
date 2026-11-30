@@ -36,7 +36,16 @@
   unused-index analysis only) but prints a loud banner with the exact fix,
   instead of failing silently;
 - installs the binary to `/usr/local/bin/pgindexai`;
-- generates `~/.config/PGindexAI/PGindexAI.yaml` with **0600** permissions and `password: null` (no secret by default);
+- **(v0.4.0) Laya TLS proxy**: generates (or **reuses** on re-run, so the
+  pin stays valid) a P-256 self-signed keypair under `/etc/laya/tls/`
+  (`key.pem` 0600 `root:<user>`, `cert.pem` 0644, SAN
+  `DNS:localhost, IP:127.0.0.1`, X.509 v3), computes the **SPKI SHA-256
+  pin** of the certificate, installs `laya-tls-proxy` to
+  `/usr/local/bin/` and deploys + enables `laya-tls-proxy.service`
+  (TLS `127.0.0.1:8443` → plaintext `127.0.0.1:8080`, hardened,
+  `Restart=on-failure`);
+- generates `~/.config/PGindexAI/PGindexAI.yaml` with **0600** permissions and `password: null` (no secret by default) — the `laya` section receives `url: "https://127.0.0.1:8443"` and the computed `tls_pinned_spki_sha256` pin (v0.4.0);
+- runs the **end-to-end TLS channel check**: `curl --cacert /etc/laya/tls/cert.pem https://127.0.0.1:8443/health` must return 200 (pinned certificate served + tunnel to Laya working) — the install fails otherwise;
 - moves ownership of the demo objects to `pgindexai` (if the database exists);
 - deploys the **hardened** systemd unit and enables the service.
 
@@ -121,16 +130,21 @@ invalid response), **all** proposals of the cycle are skipped. Without Laya,
 the daemon stays in **observation mode**: it detects, generates and logs
 proposals, but never modifies the database.
 
+**Channel (v0.4.0)**: the daemon talks to Laya **only** through the
+`laya-tls-proxy` — TLS on `https://127.0.0.1:8443`, certificate pinned by
+SPKI SHA-256 (`laya.tls_pinned_spki_sha256`), bearer token as
+defense-in-depth. The plaintext `:8080` port is never used by the daemon.
+
 At startup, a **deep health check** is performed (real test payload
 sent to `/v1/systemone`, response validated):
 
 ```
-INFO  Laya deep health OK at http://127.0.0.1:8080 (choice=0, confidence=0.98)
+INFO  Laya deep health OK at https://127.0.0.1:8443 (choice=0, confidence=0.98)
 ```
 or
 
 ```
-WARN  Laya deep health FAILED at http://127.0.0.1:8080: Laya not reachable …
+WARN  Laya deep health FAILED at https://127.0.0.1:8443: Laya not reachable …
 WARN  Decisions will be SKIPPED (no fallback) until Laya is available.
 ```
 
@@ -150,7 +164,11 @@ sudo -u postgres psql -d pgindexai_demo -f sql/demo_workload.sql
 
 ```bash
 systemctl is-active pgindexai
+systemctl is-active laya-tls-proxy      # v0.4.0 — TLS channel in front of Laya
 systemctl status pgindexai
+
+# Pinned TLS channel end-to-end (v0.4.0): must answer 200 with the pinned cert
+curl -sS --cacert /etc/laya/tls/cert.pem https://127.0.0.1:8443/health
 ```
 
 ### Logs
@@ -195,7 +213,7 @@ ORDER BY relname;"
 ### Laya unreachable
 
 ```
-WARN  Laya deep health FAILED at http://127.0.0.1:8080: Laya not reachable …
+WARN  Laya deep health FAILED at https://127.0.0.1:8443: Laya not reachable …
 WARN  Decisions will be SKIPPED (no fallback) until Laya is available.
 WARN  Laya unavailable (…): 5 proposals SKIPPED (no fallback policy).
 INFO  Applied: 0 proposal(s), skipped (no-op): 0
@@ -207,15 +225,56 @@ is applied** ("no-fallback" policy). As soon as Laya responds, the
 daemon automatically resumes decisions on the next cycle (no
 restart required).
 
-**Cause**: The Laya server is not running, the port is different, or
-it responds with an invalid structure (`choice` not a string, `confidence`
-outside `[0, 1]`).
+**Cause**: The Laya server is not running, the **TLS proxy** is down,
+the port is different, the **SPKI pin no longer matches** the served
+certificate, or Laya responds with an invalid structure (`choice` not a
+string, `confidence` outside `[0, 1]`).
 
 **Solution**:
-1. Check that `laya --server --port 8080` is active
-2. Check `laya.url` in the config
-3. Check the local firewall
-4. Test the response: `curl -s localhost:8080/v1/systemone -d '<payload>'`
+1. Check that `laya --server --port 8080` **and** `laya-tls-proxy` are
+   active (`systemctl is-active laya laya-tls-proxy`)
+2. Check the proxy logs for its exit code
+   (`sudo journalctl -u laya-tls-proxy -n 30`) — `2` = a fake responder
+   answered on `:8080`, `3` = Laya unreachable, `4` = TLS material
+3. Check `laya.url` (must be `https://127.0.0.1:8443`) and
+   `laya.tls_pinned_spki_sha256` in the config
+4. Check the local firewall
+5. Test the pinned channel: `curl --cacert /etc/laya/tls/cert.pem https://127.0.0.1:8443/health`
+
+### TLS channel failure (v0.4.0)
+
+```
+WARN  Laya deep health FAILED at https://127.0.0.1:8443: Laya not reachable
+      at https://127.0.0.1:8443: … pinned-verifier: SPKI SHA-256 of the
+      presented certificate does not match `laya.tls_pinned_spki_sha256` —
+      a different key is presenting the certificate …
+WARN  Decisions will be SKIPPED (no fallback) until Laya is available.
+```
+
+**Behavior**: the custom rustls `ServerCertVerifier` accepts **only** the
+certificate whose SPKI SHA-256 equals `laya.tls_pinned_spki_sha256`. Any
+other certificate (a regenerated keypair, a MITM, a different service) ⇒
+handshake failure ⇒ **all** Laya calls fail ⇒ batch skipped (fail-closed).
+There is no "accept" mode.
+
+**Typical causes**:
+- the keypair under `/etc/laya/tls/` was **regenerated** (e.g. a manual
+  `rm` + re-create) but the pin in the config was not updated
+- the config was copied from another machine (different pin)
+- `laya.url` points at a host/port that serves a different certificate
+
+**Solution**:
+```bash
+# 1. Recompute the pin of the certificate the proxy actually serves:
+sudo openssl x509 -in /etc/laya/tls/cert.pem -noout -pubkey \
+  | openssl pkey -pubin -outform der | openssl dgst -sha256
+# 2. Set it in ~/.config/PGindexAI/PGindexAI.yaml:
+#    laya.tls_pinned_spki_sha256: "<the 64-hex value>"
+# 3. Restart the daemon:
+sudo systemctl restart pgindexai
+```
+Or simply re-run `./install.sh` — it reuses the existing keypair,
+recomputes the pin and rewrites the config (idempotent).
 
 ### pg_stat_statements missing
 
@@ -336,6 +395,9 @@ sudo ./uninstall.sh --clean-legacy
 
 `uninstall.sh` (shellcheck-clean, no `eval`, prompts via `/dev/tty`):
 - stops and disables the service, removes the unit (and `reset-failed`);
+- **(v0.4.0)** stops and disables `laya-tls-proxy` **before** Laya,
+  removes its unit, its binary (`/usr/local/bin/laya-tls-proxy`) and the
+  TLS material (`/etc/laya/tls/`);
 - stops any orphan process (started by hand);
 - removes the binary, the config (0600), the data and the logs;
 - with `--purge`: `DROP DATABASE pgindexai_demo`, `DROP ROLE pgindexai`,
@@ -409,7 +471,14 @@ Each DDL action type is controlled by a flag in the config:
 │  └─────────────────────────────────────────────────────────────────┘   │
 │                                                                         │
 │  ┌─────────────────────────────────────────────────────────────────┐   │
-│  │  laya --server (required to apply DDL)                          │   │
+│  │ laya-tls-proxy (v0.4.0) — TLS 127.0.0.1:8443 → :8080           │   │
+│  │ cert /etc/laya/tls/cert.pem (P-256, SAN localhost/127.0.0.1)   │   │
+│  │ SPKI SHA-256 pinned (laya.tls_pinned_spki_sha256) · fail-      │   │
+│  │ closed · Bearer LAYA_API_KEY (defense-in-depth, v0.3.3)        │   │
+│  └─────────────────────────────────────────────────────────────────┘   │
+│                                                                         │
+│  ┌─────────────────────────────────────────────────────────────────┐   │
+│  │  laya --server (required to apply DDL) — plaintext :8080 only  │   │
 │  │  /v1/systemone (AI decision) + deep health check per batch      │   │
 │  │  Laya unreachable → NO DDL (no fallback)                        │   │
 │  └─────────────────────────────────────────────────────────────────┘   │

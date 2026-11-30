@@ -6,15 +6,16 @@ flowchart TB
 
     ROOT["<b>pgindexai/</b>"]
 
-    ROOT --> CARGO["Cargo.toml — Rust dependencies<br/>(sqlparser 0.52, rustls,<br/>tokio-postgres-rustls, deadpool-postgres)"]
+    ROOT --> CARGO["Cargo.toml — Rust dependencies<br/>(sqlparser 0.52, rustls + ring + tokio-rustls,<br/>tokio-postgres-rustls, deadpool-postgres)"]
     ROOT --> LOCK["Cargo.lock — locked (binary project)"]
-    ROOT --> INST["install.sh — hardened installer<br/>PG detection (SHOW) · dedicated pgindexai role<br/>targeted pg_hba · config 0600 · systemd unit · --dry-run"]
-    ROOT --> UNINST["uninstall.sh — service, binary, config<br/>--purge (database + role + pg_hba)<br/>--clean-legacy · --dry-run"]
+    ROOT --> INST["install.sh — hardened installer<br/>PG detection (SHOW) · dedicated pgindexai role<br/>targeted pg_hba · config 0600 · systemd unit · --dry-run<br/>TLS keypair + SPKI pin + laya-tls-proxy (v0.4.0)"]
+    ROOT --> UNINST["uninstall.sh — service, binary, config<br/>--purge (database + role + pg_hba)<br/>--clean-legacy · --dry-run<br/>TLS proxy unit + /etc/laya/tls (v0.4.0)"]
     ROOT --> README["README.md"]
 
     subgraph CFG["config/"]
-        YML["PGindexAI.yaml — configuration template<br/>(multi-schema, TLS, pool, densities, thresholds)"]
+        YML["PGindexAI.yaml — configuration template<br/>(multi-schema, TLS, pool, densities, thresholds,<br/>laya: url https + tls_pinned_spki_sha256 + api_key)"]
         SVC["pgindexai.service — systemd unit (reference)"]
+        SVC2["laya.service — Laya unit (reference)"]
     end
     ROOT --> CFG
 
@@ -57,10 +58,14 @@ flowchart TB
         subgraph LAYA["laya/"]
             M10["mod.rs — Laya HTTP client (deep_health + decision)"]
             M11["types.rs — Laya protocol types"]
+            M13["pin.rs — SPKI ServerCertVerifier (rustls, ring) — v0.4.0"]
+        end
+        subgraph BIN["bin/ — v0.4.0"]
+            M12["laya-tls-proxy.rs — TLS terminator 127.0.0.1:8443 → 8080<br/>serves /etc/laya/tls · startup probe (fake-responder ⇒ exit 2)<br/>exit 2 fake · 3 backend · 4 TLS material"]
         end
     end
     ROOT --> SRC
 
     classDef dir  fill:#f5f3ff,stroke:#6d28d9;
     classDef file fill:#f0fdf4,stroke:#15803d;
-    class CARGO,LOCK,INST,UNINST,README,YML,SVC,DEMO1,DEMO2,CI,D0,D1,D2,D3,D4,D5,D6,M1,M2,M3,M4,M5,M6,M7,M8,M9,M10,M11 file;
+    class CARGO,LOCK,INST,UNINST,README,YML,SVC,SVC2,DEMO1,DEMO2,CI,D0,D1,D2,D3,D4,D5,D6,M1,M2,M3,M4,M5,M6,M7,M8,M9,M10,M11,M12,M13 file;

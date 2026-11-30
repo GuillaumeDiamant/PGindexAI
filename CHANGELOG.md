@@ -7,6 +7,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-30
+
+### Added
+
+- **CWE-306 (fake responder) — the Laya decision channel is now TLS and
+  SPKI-pinned; plaintext HTTP is gone.** The v0.3.3 bearer token
+  authenticated the *channel*, not the *process*: a local user who could
+  bind port 8080 before Laya started could still run a fake responder that
+  accepts any token, and the daemon could not tell a fake 200 from a real
+  one. v0.4.0 closes that with a local TLS terminator and **key pinning**:
+  - **New binary `laya-tls-proxy`** (`src/bin/laya-tls-proxy.rs`, second
+    bin of the same crate): terminates TLS on `127.0.0.1:8443` with a
+    self-signed **P-256** certificate (SAN `DNS:localhost, IP:127.0.0.1`)
+    and tunnels plaintext to Laya on `127.0.0.1:8080`. **Startup probe
+    against fake responders**: it POSTs an *invalid* bearer to
+    `/v1/systemone` — real Laya rejects it (4xx) ⇒ the proxy starts; a
+    responder that *accepts* an invalid token (2xx) ⇒ **exit 2**;
+    unreachable backend or 3xx/5xx ⇒ **exit 3**; TLS material unreadable /
+    bind failure ⇒ **exit 4**; clean SIGINT/SIGTERM ⇒ **exit 0**. The proxy
+    logs the SPKI SHA-256 of the certificate it serves at startup so an
+    operator can check it matches the daemon config. 4 unit tests (fake
+    responder detected / 401 accepted / backend down / 5xx).
+  - **SPKI pinning in the daemon** (`src/laya/pin.rs`, new): a custom
+    rustls `ServerCertVerifier` that accepts **only** the configured
+    SPKI SHA-256 (64 hex) — the *key* is the trust anchor (no CA/name
+    checks), wired into reqwest via `use_preconfigured_tls`
+    (`src/laya/mod.rs`). Any other key ⇒ TLS handshake failure ⇒
+    **fail-closed** (no proposal). Crypto-provider discipline: **ring
+    only** across the whole dependency graph (`tokio-rustls` with
+    `default-features=false`) — an `aws-lc-rs` leak would give rustls two
+    providers and panic.
+  - **Fail-fast configuration** (`src/config.rs`): `laya.url` must be
+    `https://` **and** `laya.tls_pinned_spki_sha256` (64 hex) is
+    **mandatory** — a plaintext fallback is rejected at config load.
+    7 new validation tests.
+  - **Installer** (`install.sh`): generates the P-256 keypair →
+    `/etc/laya/tls/{cert,key}.pem` (key `0600 root:<user>`, cert `0644`,
+    dir `0750`), computes the SPKI pin
+    (`openssl x509 -noout -pubkey | openssl pkey -pubin -outform der |
+    openssl dgst -sha256`), installs the hardened
+    `laya-tls-proxy.service` (`User=<target>`, `After=laya.service`,
+    `Restart=on-failure`) with the binary at
+    `/usr/local/bin/laya-tls-proxy`, verifies the TLS channel end-to-end
+    (curl `--cacert` on the pinned certificate → `/health` 200), and writes
+    `url: https://127.0.0.1:8443` + the pin (+ `api_key`) into the daemon
+    config — existing configs are **migrated in place** (single awk pass:
+    http→https, pin inserted, `api_key` inserted, pin normalized when the
+    certificate changed). An existing keypair is **reused** on re-run so
+    the pin in the config keeps matching the served certificate.
+  - **Uninstaller** (`uninstall.sh`): removes the `laya-tls-proxy` unit
+    (stopped **before** `laya`), the `/etc/laya/tls/` keypair and the
+    `/usr/local/bin/laya-tls-proxy` binary.
+  - **Docs**: README (features list, config example, installer steps,
+    rewritten "Channel security" section incl. the attack model),
+    `config/PGindexAI.yaml` template (https + pin), the architecture docs
+    (`docs/architecture/01|02|04|05|06`) and all 6 re-rendered diagrams.
+  - **The bearer token stays as defense-in-depth** (v0.3.3 behavior
+    unchanged): `401` ⇒ fail-closed; `api_key: null` = explicit opt-out
+    with a loud startup warning.
+
+### Changed
+
+- `laya.url` must now point at the TLS proxy (`https://127.0.0.1:8443`);
+  `http://` values are rejected at config load (no silent plaintext
+  fallback).
+- `Cargo.toml`: `tokio-rustls 0.26` (`default-features=false`, `ring`) and
+  `ring 0.17` added (direct dependencies — the pinned verifier and the
+  proxy need them; `tokio-rustls`' default `aws_lc_rs` provider is
+  explicitly disabled so rustls sees exactly one provider); version →
+  0.4.0.
+
 ## [0.3.3] - 2026-11-27
 
 ### Fixed

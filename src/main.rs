@@ -82,12 +82,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
 
     // Create the Laya client
     //
-    // CWE-306 (v0.3.3): the channel to Laya is authenticated with a bearer
-    // token (`laya.api_key` here, `LAYA_API_KEY` on the Laya service — the
-    // installer generates both from the same random value). A 401 from Laya
-    // blocks ALL decisions (fail-closed). A missing key keeps pre-v0.3.3
-    // deployments working but leaves the channel unauthenticated — warned,
-    // never silent.
+    // v0.4.0: the channel is ALWAYS TLS — the daemon connects to
+    // `laya-tls-proxy` (`laya.url`, 127.0.0.1:8443) with the proxy's SPKI
+    // pinned (`laya.tls_pinned_spki_sha256`); a wrong key fails the handshake
+    // (fail-closed, no plaintext fallback).
+    //
+    // CWE-306 (v0.3.3): the bearer token (`laya.api_key` here, `LAYA_API_KEY`
+    // on the Laya service — the installer generates both from the same random
+    // value) authenticates the daemon to the real Laya engine behind the
+    // proxy (defense-in-depth). A 401 from Laya blocks ALL decisions (fail-
+    // closed). A missing key keeps pre-v0.3.3 deployments working but leaves
+    // the channel unauthenticated — warned, never silent.
     if cfg.laya.api_key.is_none() {
         warn!(
             "laya.api_key is NOT set — the channel to Laya is UNAUTHENTICATED. \
@@ -99,7 +104,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
         &cfg.laya.url,
         cfg.laya.timeout_seconds,
         cfg.laya.api_key.clone(),
-    );
+        cfg.laya.tls_pinned_spki_sha256.as_deref(),
+    )?;
 
     // DEEP health check: an actual test payload, not just GET /health
     match laya.deep_health().await {
