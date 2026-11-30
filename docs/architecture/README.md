@@ -68,6 +68,7 @@ PostgreSQL             Daemon pgindexai              Laya server
 - **PostgreSQL 16+** (ideally with `pg_stat_statements` enabled — without it, the daemon enters **degraded** mode: missing-index detection is disabled)
 - **Laya server** (`laya`) in server mode on a local port — **required to apply DDL** (no-fallback policy: without an active Laya, the daemon stays in observation mode)
 - **Rust toolchain** (to build from source)
+- **OpenSSL** (TLS keypair, SPKI pin and Laya channel key are generated with it by the installer — preinstalled on Ubuntu)
 
 ## License
 

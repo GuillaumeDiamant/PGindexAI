@@ -340,6 +340,7 @@ index_logging:
 - **PostgreSQL 16+** (ideally with the `pg_stat_statements` extension enabled — without it, the daemon enters degraded mode: missing-index detection disabled). **Admin connection** for the installer: by default `sudo -u postgres psql` (peer auth, no password); if the `postgres` role has a password, pass `--pg-password PASS` or `PG_PASSWORD` (pg_hba must allow `scram-sha-256`/`md5`; `PGHOST`/`PGPORT` select a TCP endpoint)
 - **Laya server** (`laya`) in server mode on a local port — **required**: `install.sh` sets it up **before** creating or attaching the target database and aborts if it is missing or unhealthy; at runtime, without it the daemon stays in observation mode (no database modification). It is the official **laya.cpp** binary ([`lkarlslund/laya.cpp`](https://github.com/lkarlslund/laya.cpp), MIT) running the [`convaiinnovations/laya-typed-decisions`](https://huggingface.co/convaiinnovations/laya-typed-decisions) Hugging Face model — `install.sh` can fetch both for you (SHA-256 verified)
 - **Rust toolchain** (to build from source)
+- **OpenSSL** (the installer generates the TLS keypair, the SPKI pin and the Laya channel key with it — preinstalled on Ubuntu; when missing, the installer offers `apt-get install openssl`)
 
 ### 🔧 Automatic installation script
 

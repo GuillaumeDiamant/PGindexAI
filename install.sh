@@ -5,6 +5,9 @@
 # Prerequisites:
 #   - PostgreSQL 16+ (psql binary + working cluster)
 #   - Rust toolchain (cargo)
+#   - OpenSSL (TLS keypair, SPKI pin and the Laya channel key are all
+#     generated with it — preinstalled on Ubuntu; the installer offers
+#     'apt-get install openssl' when missing)
 #   - sudo access (default admin connection: 'sudo -u postgres psql' peer auth
 #     — or --pg-password PASS / PG_PASSWORD env var when the 'postgres' role
 #     has a password and pg_hba.conf allows it; the sudo password is asked
@@ -831,6 +834,29 @@ check_rust() {
         error "Rust is required to compile pgindexai"
         exit 1
     fi
+}
+
+check_openssl() {
+    step "Checking OpenSSL..."
+    if command -v openssl &>/dev/null; then
+        info "OpenSSL detected ($(openssl version 2>/dev/null | awk '{print $2}'))"
+        return 0
+    fi
+    if ask "OpenSSL not found. Install it via apt-get? [Y/n]" Y; then
+        if ! run sudo apt-get install -y openssl; then
+            # Stale/missing package lists (minimal VM) — refresh and retry once.
+            run sudo apt-get update
+            run sudo apt-get install -y openssl
+        fi
+    else
+        error "OpenSSL is required — the installer uses it to generate the TLS keypair (genpkey), the SPKI pin (x509/pkey/dgst) and the Laya channel key (rand -hex 32)"
+        exit 1
+    fi
+    if ! command -v openssl &>/dev/null; then
+        error "OpenSSL is still missing after the install attempt — install it manually (e.g. 'sudo apt-get install openssl') and re-run"
+        exit 1
+    fi
+    info "OpenSSL installed ($(openssl version 2>/dev/null | awk '{print $2}'))"
 }
 
 # ─────────────────────────────────────────────
@@ -2435,7 +2461,7 @@ main() {
     echo "  PGindexAI Installer (secure)"
     echo "============================================"
     echo ""
-    echo "  Prerequisites: PostgreSQL 16+, cargo (Rust), sudo — and"
+    echo "  Prerequisites: PostgreSQL 16+, cargo (Rust), OpenSSL, sudo — and"
     echo "  Laya, the decision engine: a REQUIRED prerequisite of"
     echo "  PGindexAI (the daemon's index decisions come from Laya)."
     echo "  It is checked BEFORE any database step; if missing, the"
@@ -2445,6 +2471,7 @@ main() {
     check_sudo
     check_postgres
     check_rust
+    check_openssl
     echo ""
     resolve_demo_choice
     echo ""

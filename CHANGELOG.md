@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **install.sh**: OpenSSL is now a declared prerequisite — checked up
+  front (the TLS keypair, the SPKI pin and the Laya channel key are all
+  generated with it) and offered via `apt-get install openssl` when
+  missing, instead of failing mid-TLS-step on a minimal system.
+
 ### Fixed
 
 - **install.sh**: the proxy TLS key is now `0640 root:<user>` instead of
