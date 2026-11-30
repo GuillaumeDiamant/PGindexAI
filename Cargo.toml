@@ -1,6 +1,6 @@
 [package]
 name = "pgindexai"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2021"
 description = "Real-time PostgreSQL index management driven by Laya decision engine"
 license = "MIT"
@@ -9,8 +9,14 @@ license = "MIT"
 tokio = { version = "1", features = ["full"] }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"] }
 tokio-postgres-rustls = "0.14"
+# NB: default-features = false — tokio-rustls 0.26 defaults to the
+# `aws_lc_rs` provider, which would give rustls TWO providers and panic on
+# `CryptoProvider::get_default_or_install_from_crate_features()`. We pin the
+# `ring` provider everywhere (see `rustls` below).
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-pemfile = "2"
+ring = "0.17"
 webpki-roots = "0.26"
 deadpool-postgres = "0.14"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }

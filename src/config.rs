@@ -101,6 +101,35 @@ impl Config {
                 );
             }
         }
+        // v0.4.0: the Laya channel is ALWAYS TLS through `laya-tls-proxy`
+        // with the proxy key pinned (see `laya::pin`). A plaintext `http://`
+        // URL and a missing/malformed SPKI pin are rejected here, at config
+        // load — not at the first handshake. There is no fallback channel.
+        if !self
+            .laya
+            .url
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("https://")
+        {
+            errs.push(
+                "laya.url must use https:// — in v0.4.0 the Laya channel goes \
+                 through laya-tls-proxy (TLS on 127.0.0.1:8443)"
+                    .to_string(),
+            );
+        }
+        match &self.laya.tls_pinned_spki_sha256 {
+            Some(pin) if !pin.trim().is_empty() => {
+                if let Err(e) = crate::laya::pin::parse_spki_sha256_hex(pin) {
+                    errs.push(format!("laya.tls_pinned_spki_sha256 is invalid: {e}"));
+                }
+            }
+            _ => errs.push(
+                "laya.tls_pinned_spki_sha256 is required — 64-hex SPKI SHA-256 \
+                 fingerprint of the laya-tls-proxy certificate (install.sh computes it)"
+                    .to_string(),
+            ),
+        }
 
         let ssl = self.postgresql.ssl_mode.to_ascii_lowercase();
         if !matches!(
@@ -233,6 +262,14 @@ pub struct LayaConfig {
     /// at startup. `null` (not an empty string) is the explicit opt-out.
     #[serde(default)]
     pub api_key: Option<String>,
+    /// SPKI SHA-256 fingerprint (64 hex characters) of the `laya-tls-proxy`
+    /// certificate (v0.4.0). The daemon pins this key: a connection to
+    /// `laya.url` is trusted ONLY when the peer presents a certificate whose
+    /// SubjectPublicKeyInfo hashes to this value (see `laya::pin`). install.sh
+    /// generates the P-256 keypair under `/etc/laya/tls/` and computes this
+    /// fingerprint with openssl.
+    #[serde(default)]
+    pub tls_pinned_spki_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -537,7 +574,15 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
             "ssl_root_cert",
         ],
     ),
-    ("laya", &["url", "timeout_seconds", "api_key"]),
+    (
+        "laya",
+        &[
+            "url",
+            "timeout_seconds",
+            "api_key",
+            "tls_pinned_spki_sha256",
+        ],
+    ),
     (
         "actions",
         &["create_index", "drop_unused", "rebuild_fragmented"],
@@ -674,7 +719,8 @@ postgresql:
   database: pgindexai_demo
   ssl_mode: disable
 laya:
-  url: http://127.0.0.1:8080
+  url: https://127.0.0.1:8443
+  tls_pinned_spki_sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 actions:
   create_index: true
   drop_unused: true
@@ -722,7 +768,8 @@ postgresql:
   password: null
   ssl_root_cert: /etc/ssl/certs/pg-ca.pem
 laya:
-  url: http://127.0.0.1:8080
+  url: https://127.0.0.1:8443
+  tls_pinned_spki_sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
   timeout_seconds: 30
   api_key: 4f0c9a2e7b1d3e5f6a8c0d2e4f6a8c0e1a2b3c4d5e6f708192a3b4c5d6e7f809
 actions:
@@ -814,7 +861,8 @@ postgresql:
   database: pgindexai_demo
   ssl_mode: disable
 laya:
-  url: http://127.0.0.1:8080
+  url: https://127.0.0.1:8443
+  tls_pinned_spki_sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 actions:
   create_index: true
   drop_unused: true
@@ -867,7 +915,8 @@ postgresql:
   database: pgindexai_demo
   ssl_mode: disable
 laya:
-  url: http://127.0.0.1:8080
+  url: https://127.0.0.1:8443
+  tls_pinned_spki_sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 actions:
   create_index: true
   drop_unused: true
@@ -916,7 +965,8 @@ postgresql:
   database: pgindexai_demo
   ssl_mode: disable
 laya:
-  url: http://127.0.0.1:8080
+  url: https://127.0.0.1:8443
+  tls_pinned_spki_sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 actions:
   create_index: true
   drop_unused: true
@@ -972,7 +1022,8 @@ postgresql:
   database: pgindexai_demo
   ssl_mode: disable
 laya:
-  url: http://127.0.0.1:8080
+  url: https://127.0.0.1:8443
+  tls_pinned_spki_sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
   api_key: {api_key_yaml}
 actions:
   create_index: true
@@ -1009,7 +1060,8 @@ postgresql:
   database: pgindexai_demo
   ssl_mode: disable
 laya:
-  url: http://127.0.0.1:8080
+  url: https://127.0.0.1:8443
+  tls_pinned_spki_sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 actions:
   create_index: true
   drop_unused: true
@@ -1028,6 +1080,69 @@ thresholds:
         assert!(
             err.to_string().contains("laya.api_key is set but empty"),
             "an empty key must be rejected, got: {err}"
+        );
+    }
+
+    /// v0.4.0: the Laya channel goes through `laya-tls-proxy` (TLS) with the
+    /// proxy's SPKI pinned. Config validation enforces both fail-fast: an
+    /// `http://` URL and a missing/malformed pin are rejected at load time —
+    /// there is no plaintext fallback channel.
+    #[test]
+    fn test_laya_https_url_and_spki_pin_are_required() {
+        let config_with = |url: &str, pin_yaml: &str| -> Config {
+            let yaml = format!(
+                r#"
+postgresql:
+  host: localhost
+  port: 5432
+  user: pgindexai
+  database: pgindexai_demo
+  ssl_mode: disable
+laya:
+  url: {url}
+  tls_pinned_spki_sha256: {pin_yaml}
+actions:
+  create_index: true
+  drop_unused: true
+  rebuild_fragmented: true
+thresholds:
+  cycle_seconds: 60
+"#
+            );
+            let value: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+            serde_yaml::from_value(value).unwrap()
+        };
+
+        let good_pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        // https + well-formed pin → accepted
+        let cfg = config_with("https://127.0.0.1:8443", good_pin);
+        assert!(cfg.validate().is_ok(), "https + pin must validate");
+
+        // http:// → rejected (the plaintext channel no longer exists)
+        let cfg = config_with("http://127.0.0.1:8080", good_pin);
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("laya.url must use https"),
+            "an http:// URL must be rejected, got: {err}"
+        );
+
+        // Missing pin → rejected
+        let cfg = config_with("https://127.0.0.1:8443", "null");
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("laya.tls_pinned_spki_sha256 is required"),
+            "a missing pin must be rejected, got: {err}"
+        );
+
+        // Malformed pin (6 hex chars) → rejected
+        let cfg = config_with("https://127.0.0.1:8443", "\"abcdef\"");
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("laya.tls_pinned_spki_sha256 is invalid"),
+            "a malformed pin must be rejected, got: {err}"
         );
     }
 }

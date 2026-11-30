@@ -8,7 +8,7 @@
 %%  Sources:
 %%   - docs/architecture/01-system-overview.md
 %%   - docs/architecture/06-deployment.md
-%%   - README.md — "Channel security (v0.3.3 — CWE-306)"
+%%   - README.md — "Channel security (v0.3.3 bearer token → v0.4.0 TLS + SPKI pinning)"
 %% =====================================================================
 flowchart TB
 
@@ -30,6 +30,10 @@ flowchart TB
             IW["<b>IndexLog Writer</b><br/>JSONL + rotation (10 MB × 5)"]
         end
 
+        subgraph PROXYSVC["laya-tls-proxy.service — pinned TLS channel (v0.4.0)"]
+            PX["<b>laya-tls-proxy</b> (2nd Rust bin)<br/>TLS 127.0.0.1:8443 → plaintext 127.0.0.1:8080<br/>startup probe: invalid bearer ⇒ 4xx OK<br/>accepts invalid bearer ⇒ exit 2 (fake responder)"]
+        end
+
         subgraph LAYASVC["laya.service — Laya AI decision engine (prerequisite)"]
             LAYA["<b>laya server</b> (laya.cpp)<br/>POST /v1/systemone · GET /health<br/>model: typed-decisions"]
         end
@@ -39,11 +43,12 @@ flowchart TB
             OBJS["<b>Managed objects</b><br/>tables + indexes<br/>DROP / REINDEX / CREATE"]
         end
 
-        YAML[("PGindexAI.yaml<br/>~/.config/PGindexAI/ (0600)<br/>password: null")]
+        YAML[("PGindexAI.yaml<br/>~/.config/PGindexAI/ (0600)<br/>password: null<br/>laya.tls_pinned_spki_sha256")]
         ENVK[("/etc/laya/laya.env<br/>LAYA_API_KEY (0640)")]
+        TLSC[("/etc/laya/tls/<br/>cert.pem (0644) + key.pem (0600)<br/>P-256 self-signed (SAN: localhost, 127.0.0.1)")]
         LOGF[("index_operations.log<br/>/var/log/pgindexai/")]
         JOURNAL[("systemd journal<br/>tracing (JSON)")]
-        INST["<b>install.sh / uninstall.sh</b><br/>hardened provisioning (idempotent)"]
+        INST["<b>install.sh / uninstall.sh</b><br/>hardened provisioning (idempotent)<br/>keypair + SPKI pin (v0.4.0)"]
     end
 
     NOTE["<b>No-fallback policy</b><br/>Laya unreachable or invalid response ⇒<br/>all proposals SKIPPED (observation mode, no DDL)"]
@@ -58,18 +63,23 @@ flowchart TB
     CORE -.->|"evidence queries (SELECT)<br/>TLS rustls: chain + hostname always validated<br/>peer auth — dedicated non-superuser role pgindexai"| EVID
     DDL ==>|"online DDL (write)"| OBJS
 
-    %% --- daemon ↔ Laya (decision channel — v0.3.3) ---
-    LC -->|"HTTP POST /v1/systemone<br/>Bearer: LAYA_API_KEY"| LAYA
-    LAYA -->|"choice + confidence"| LC
+    %% --- daemon ↔ Laya (decision channel — v0.4.0: pinned TLS via laya-tls-proxy) ---
+    LC ==>|"HTTPS POST /v1/systemone<br/>SPKI SHA-256 pinned (fail-closed)<br/>Bearer: LAYA_API_KEY (defense-in-depth)"| PX
+    PX -->|"plaintext HTTP (localhost :8080)"| LAYA
+    LAYA -->|"choice + confidence"| PX
+    PX -->|"response (tunneled)"| LC
 
     %% --- artifacts ---
     YAML -.->|"loaded at startup"| CLI
     IW --> LOGF
     CLI --> JOURNAL
     ENVK -.->|"unit EnvironmentFile → LAYA_API_KEY"| LAYA
+    TLSC -.->|"cert + key (served by the proxy)"| PX
+    TLSC -.->|"SPKI SHA-256 → laya.tls_pinned_spki_sha256"| YAML
 
     %% --- provisioning ---
     INST -.->|"binary + pgindexai.service"| DAEMON
+    INST -.->|"laya-tls-proxy.service + keypair (v0.4.0)"| PROXYSVC
     INST -.->|"role pgindexai · pg_hba (peer map)<br/>pg_stat_statements · shared_preload_libraries"| PGSVC
 
     %% --- policy ---
@@ -79,7 +89,7 @@ flowchart TB
     classDef db   fill:#eff6ff,stroke:#1d4ed8;
     classDef file fill:#f0fdf4,stroke:#15803d;
     classDef pol  fill:#fefce8,stroke:#a16207;
-    class LAYA svc;
+    class LAYA,PX svc;
     class EVID,OBJS db;
-    class YAML,ENVK,LOGF,JOURNAL file;
+    class YAML,ENVK,LOGF,JOURNAL,TLSC file;
     class NOTE pol;

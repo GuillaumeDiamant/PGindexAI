@@ -157,6 +157,30 @@ stop_service() {
         run sudo pkill -x "$SERVICE_NAME" || true
     fi
 
+    # v0.4.0 — Laya TLS proxy: stop it FIRST (it fronts Laya), then remove
+    # the unit and its keypair. The proxy binary is removed in remove_binary.
+    local proxy_unit="/etc/systemd/system/laya-tls-proxy.service"
+    if [[ -f "$proxy_unit" ]]; then
+        run sudo systemctl stop laya-tls-proxy 2>/dev/null || true
+        run sudo systemctl disable laya-tls-proxy 2>/dev/null || true
+        run sudo rm -f "$proxy_unit"
+        run sudo systemctl daemon-reload
+        run sudo systemctl reset-failed laya-tls-proxy 2>/dev/null || true
+        info "laya-tls-proxy service stopped, disabled, unit removed"
+    else
+        info "No laya-tls-proxy unit found (nothing to remove)"
+    fi
+    if command -v pgrep &>/dev/null && pgrep -x "laya-tls-proxy" >/dev/null 2>&1; then
+        warn "laya-tls-proxy process running — stopping..."
+        run sudo pkill -x "laya-tls-proxy" || true
+    fi
+    # TLS keypair of the proxy (key 0600, cert 0644) — removed with it.
+    local laya_tls_dir="/etc/laya/tls"
+    if [[ -d "$laya_tls_dir" ]]; then
+        run sudo rm -rf "$laya_tls_dir"
+        info "TLS material removed ($laya_tls_dir)"
+    fi
+
     # Laya decision engine (served by install.sh as 'laya') — the Laya
     # BINARY AND MODELS are NOT removed: they are external components and
     # may be used by other tools. Only the service is cleaned up.
@@ -195,6 +219,13 @@ remove_binary() {
         info "Binary removed: $BIN_PATH"
     else
         info "No binary found ($BIN_PATH)"
+    fi
+    # v0.4.0: the TLS proxy in front of Laya (installed alongside the daemon).
+    if [[ -f "/usr/local/bin/laya-tls-proxy" ]]; then
+        run sudo rm -f "/usr/local/bin/laya-tls-proxy"
+        info "TLS proxy removed: /usr/local/bin/laya-tls-proxy"
+    else
+        info "No laya-tls-proxy binary found (nothing to remove)"
     fi
 }
 
@@ -318,6 +349,7 @@ verify() {
     echo "============================================"
     echo ""
     echo "  Service    : $SERVICE_NAME — stopped, unit removed"
+    echo "  TLS proxy  : laya-tls-proxy — unit + /etc/laya/tls keypair + binary removed (v0.4.0)"
     echo "  Laya       : unit removed (binary + models PRESERVED — external component)"
     echo "  Binary    : $BIN_PATH — removed"
     echo "  Files   : config, data, logs removed"
