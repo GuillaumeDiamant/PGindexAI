@@ -898,7 +898,12 @@ pub async fn cleanup_invalid_indexes(
 
     let mut dropped = 0u64;
     for row in &rows {
-        let oid: i32 = row.get(0);
+        // CWE-704: `indexrelid` is an OID (`u32` in tokio-postgres). Reading
+        // it as `i32` panics `Row::get` (type mismatch) the moment an invalid
+        // index exists — which is exactly when this cleanup runs (a failed or
+        // timed-out CREATE/REINDEX CONCURRENTLY), taking the daemon down and
+        // leaving the invalid index behind.
+        let oid: u32 = row.get(0);
         // pg_drop_index: the internal function of DROP INDEX (works on invalid indexes)
         if client
             .execute("SELECT pg_catalog.pg_drop_index($1)", &[&oid])
