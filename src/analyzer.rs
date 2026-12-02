@@ -114,7 +114,19 @@ impl Analyzer {
         }
     }
 
+    /// Upper bound on the zero-scan indexes tracked per cycle. The
+    /// observation clock must cover EVERY unused index (not just the
+    /// proposal budget) or the clocks of the indexes outside the budget
+    /// would be pruned and they could never become eligible.
+    const TRACKING_MAX_ROWS: i64 = 10_000;
+
     /// Analyze unused indexes
+    ///
+    /// Two gates (CodeQL #9 / CWE-841): the global one (server uptime
+    /// ≥ window) and the per-index one — each index must have been
+    /// observed unused for the full window before it is a DROP
+    /// candidate. A brand-new index (created after startup, or whose
+    /// statistics were just reset) starts its clock at first sight.
     async fn analyze_unused(
         &self,
     ) -> Result<Vec<Proposal>, Box<dyn std::error::Error + Sync + Send>> {
@@ -131,10 +143,29 @@ impl Analyzer {
         }
 
         let schemas = &self.config.analysis.schemas;
-        let unused = queries::get_unused_indexes(&self.pool, schemas, self.cap() as i64).await?;
-        let mut proposals = Vec::new();
+        let candidates =
+            queries::get_unused_indexes(&self.pool, schemas, Self::TRACKING_MAX_ROWS).await?;
 
-        for idx in unused {
+        // Per-index observation window: the clock of each zero-scan
+        // index starts (or continues) now; only indexes observed unused
+        // for the full window are eligible.
+        let tracked = queries::track_unused_indexes(
+            &self.pool,
+            &candidates
+                .iter()
+                .map(|i| (i.schemaname.clone(), i.indexname.clone()))
+                .collect::<Vec<_>>(),
+            threshold_minutes,
+        )
+        .await?;
+        let eligible: HashMap<(String, String), chrono::DateTime<chrono::Utc>> = tracked
+            .into_iter()
+            .map(|t| ((t.schemaname, t.indexname), t.first_seen))
+            .collect();
+
+        let mut proposals = Vec::new();
+        // Proposal budget (top-N by size, as before).
+        for idx in candidates.iter().take(self.cap() as usize) {
             if !(self.guard_identifier("schema", &idx.schemaname)
                 && self.guard_identifier("table", &idx.tablename)
                 && self.guard_identifier("index", &idx.indexname))
@@ -142,14 +173,22 @@ impl Analyzer {
                 continue;
             }
 
+            let Some(since) = eligible.get(&(idx.schemaname.clone(), idx.indexname.clone())) else {
+                debug!(
+                    "{}.{} observed unused for less than {}min — not a DROP candidate yet",
+                    idx.schemaname, idx.indexname, threshold_minutes
+                );
+                continue;
+            };
+
             let reason = format!(
-                "Index {} on {}.{} never scanned since {}. Size: {} bytes. Observed unused for at least {}min.",
+                "Index {} on {}.{} never scanned; observed unused since {} (window: {}min). Size: {} bytes.",
                 idx.indexname,
                 idx.schemaname,
                 idx.tablename,
-                idx.installed_at.to_rfc3339(),
-                idx.size_bytes,
-                threshold_minutes
+                since.to_rfc3339(),
+                threshold_minutes,
+                idx.size_bytes
             );
 
             let ddl = format!("DROP INDEX IF EXISTS {}.{}", idx.schemaname, idx.indexname);
@@ -159,9 +198,9 @@ impl Analyzer {
                 ddl,
                 reason,
                 confidence: 0.0, // Will be updated by Laya
-                table: idx.tablename,
-                schema: idx.schemaname,
-                index_name: Some(idx.indexname),
+                table: idx.tablename.clone(),
+                schema: idx.schemaname.clone(),
+                index_name: Some(idx.indexname.clone()),
                 column: None,
                 index_method: None, // DROP INDEX: not applicable
                 null_predicate: None,

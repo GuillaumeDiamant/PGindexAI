@@ -94,6 +94,11 @@ pub struct TableCardinality {
 /// an index never scanned may have been scanned just before the last restart.
 /// The "unused" detection is therefore only applied if the server has been up for
 /// at least `min_observation_minutes` minutes.
+///
+/// This is the GLOBAL (server-level) gate. The precise gate is per index:
+/// `track_unused_indexes` requires each index to have been observed
+/// unused for the full window (CodeQL #9 / CWE-841) — a brand-new index
+/// is never eligible on sight, whatever the server uptime.
 pub async fn observation_window_ok(
     pool: &Pool,
     min_observation_minutes: u64,
@@ -120,6 +125,132 @@ pub async fn observation_window_ok(
         )
         .await?;
     Ok(row.get::<_, bool>(0))
+}
+
+/// Ensure the per-index observation table exists (idempotent).
+///
+/// CodeQL #9 (CWE-841): gating DROPs on server uptime ALONE is not
+/// enough — an index created after startup (or whose statistics were
+/// just reset) has `idx_scan = 0` and was immediately "unused for the
+/// full window" on a long-running server. The daemon records, per
+/// index, the first time it saw it unused; the index only becomes a
+/// DROP candidate after `thresholds.unused_minutes` of CONTINUOUS
+/// observation (see `track_unused_indexes`).
+pub async fn ensure_observation_table(
+    pool: &Pool,
+) -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
+    let client = pool.get().await?;
+    client
+        .batch_execute(
+            "CREATE SCHEMA IF NOT EXISTS pgindexai;
+             CREATE TABLE IF NOT EXISTS pgindexai.known_indexes (
+                 schema_name text NOT NULL,
+                 index_name  text NOT NULL,
+                 first_seen  timestamptz NOT NULL,
+                 last_seen   timestamptz NOT NULL,
+                 PRIMARY KEY (schema_name, index_name)
+             );",
+        )
+        .await?;
+    Ok(())
+}
+
+/// An index observed unused for the full window, with its clock.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackedUnusedIndex {
+    pub schemaname: String,
+    pub indexname: String,
+    /// When the current observation streak started.
+    pub first_seen: chrono::DateTime<chrono::Utc>,
+}
+
+/// Refresh the per-index observation clocks and return the indexes
+/// observed unused for at least `unused_minutes` (the DROP-eligible set).
+///
+/// Semantics (CodeQL #9, CWE-841):
+/// - newly seen index: `first_seen = now()` → NOT eligible yet;
+/// - index seen again: `last_seen = now()`, and if the gap since the
+///   last observation exceeds the window the streak is broken (daemon
+///   down, index dropped and recreated, …) → `first_seen` restarts;
+/// - index no longer unused (or absent): its clock is DROPPED — if it
+///   becomes unused again, the window restarts from scratch.
+///
+/// `candidates` is the FULL current zero-scan set (not just the
+/// proposal budget): pruning must see every index or clocks outside
+/// the budget would be lost.
+pub async fn track_unused_indexes(
+    pool: &Pool,
+    candidates: &[(String, String)],
+    unused_minutes: u64,
+) -> Result<Vec<TrackedUnusedIndex>, Box<dyn std::error::Error + Sync + Send>> {
+    ensure_observation_table(pool).await?;
+    // Same guard as `observation_window_ok`: make_interval's `mins`
+    // argument is a 32-bit integer — reject out-of-range loudly, never
+    // silently wrap into a negative interval.
+    let mins: i32 = i32::try_from(unused_minutes).map_err(|_| {
+        format!(
+            "thresholds.unused_minutes {unused_minutes} exceeds the 32-bit range supported by make_interval (max {})",
+            i32::MAX
+        )
+    })?;
+    let mut client = pool.get().await?;
+    let schemas: Vec<String> = candidates.iter().map(|(s, _)| s.clone()).collect();
+    let indexes: Vec<String> = candidates.iter().map(|(_, i)| i.clone()).collect();
+
+    // One transaction: upsert the clocks, drop the clocks of indexes
+    // that are no longer unused, then read back the eligible set.
+    // Separate sequential statements (not one CTE): a data-modifying
+    // CTE and the main query share one snapshot, so a final SELECT
+    // that does not reference the CTE would read the PRE-upsert rows.
+    let tx = client.transaction().await?;
+
+    tx.execute(
+        "INSERT INTO pgindexai.known_indexes (schema_name, index_name, first_seen, last_seen)
+         SELECT c.schema_name, c.index_name, now(), now()
+         FROM unnest($1::text[], $2::text[]) AS c(schema_name, index_name)
+         ON CONFLICT (schema_name, index_name) DO UPDATE
+         SET last_seen = now(),
+             first_seen = CASE
+                 WHEN now() - pgindexai.known_indexes.last_seen > make_interval(mins => $3)
+                 THEN now()
+                 ELSE pgindexai.known_indexes.first_seen
+             END",
+        &[&schemas, &indexes, &mins],
+    )
+    .await?;
+
+    tx.execute(
+        "DELETE FROM pgindexai.known_indexes k
+         WHERE NOT EXISTS (
+             SELECT 1 FROM unnest($1::text[], $2::text[]) AS c(schema_name, index_name)
+             WHERE c.schema_name = k.schema_name
+               AND c.index_name = k.index_name
+         )",
+        &[&schemas, &indexes],
+    )
+    .await?;
+
+    let eligible_rows: Vec<(String, String, chrono::DateTime<chrono::Utc>)> = tx
+        .query(
+            "SELECT schema_name, index_name, first_seen
+             FROM pgindexai.known_indexes
+             WHERE first_seen <= now() - make_interval(mins => $1)",
+            &[&mins],
+        )
+        .await?
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    tx.commit().await?;
+
+    Ok(eligible_rows
+        .into_iter()
+        .map(|(schemaname, indexname, first_seen)| TrackedUnusedIndex {
+            schemaname,
+            indexname,
+            first_seen,
+        })
+        .collect())
 }
 
 /// Fetch the unused indexes (never scanned within the observation window).
@@ -2606,6 +2737,378 @@ mod tests {
                 .await
                 .unwrap();
         });
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // CodeQL #9 (ai-scan/cwe-841): per-index observation window
+    //
+    // `observation_window_ok` only checks SERVER uptime — an index
+    // created after startup (or whose statistics were just reset) has
+    // `idx_scan = 0` and was immediately "unused for the full window"
+    // on a long-running server. The per-index clock must start at the
+    // first observation, and the index is eligible only after
+    // `unused_minutes` of CONTINUOUS observation.
+    //
+    // The four tests share the tracking table (the prune step touches
+    // every row), so they serialize on a lock.
+    // ─────────────────────────────────────────────────────────────────
+
+    static OBS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Connection pool for the observation-window live tests.
+    fn obs_test_pool() -> Option<(tokio::runtime::Runtime, deadpool_postgres::Pool)> {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pool = rt.block_on(async {
+            let mut c = deadpool_postgres::Config::new();
+            c.host = Some("/var/run/postgresql".to_string());
+            c.port = Some(5432);
+            c.user = Some("postgres".to_string());
+            c.dbname = Some(test_db());
+            c.create_pool(
+                Some(deadpool_postgres::Runtime::Tokio1),
+                tokio_postgres::NoTls,
+            )
+            .ok()
+        });
+        let pool = pool?;
+        if rt.block_on(pool.get()).is_err() {
+            return None;
+        }
+        Some((rt, pool))
+    }
+
+    /// An unused (never-scanned) non-unique btree index in a decoy schema.
+    fn setup_decoy_index(
+        rt: &tokio::runtime::Runtime,
+        pool: &deadpool_postgres::Pool,
+        schema: &str,
+        index: &str,
+    ) {
+        let client = rt.block_on(pool.get()).unwrap();
+        rt.block_on(async {
+            client
+                .execute(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"), &[])
+                .await
+                .unwrap();
+            client
+                .execute(&format!("CREATE SCHEMA {schema}"), &[])
+                .await
+                .unwrap();
+            client
+                .execute(&format!("CREATE TABLE {schema}.tbl (id int)"), &[])
+                .await
+                .unwrap();
+            client
+                .execute(&format!("CREATE INDEX {index} ON {schema}.tbl (id)"), &[])
+                .await
+                .unwrap();
+        });
+    }
+
+    /// Drop the decoy schema and its observation clocks.
+    fn cleanup_obs(rt: &tokio::runtime::Runtime, pool: &deadpool_postgres::Pool, schema: &str) {
+        let client = rt.block_on(pool.get()).unwrap();
+        rt.block_on(async {
+            client
+                .execute(
+                    "DELETE FROM pgindexai.known_indexes WHERE schema_name = $1",
+                    &[&schema],
+                )
+                .await
+                .unwrap();
+            client
+                .execute(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"), &[])
+                .await
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn test_newly_seen_index_not_immediately_eligible_live() {
+        let _lock = OBS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let Some((rt, pool)) = obs_test_pool() else {
+            eprintln!(
+                "SKIP test_newly_seen_index_not_immediately_eligible_live: no local PostgreSQL"
+            );
+            return;
+        };
+        const SCHEMA: &str = "x9a";
+        const IDX: &str = "x9a_decoy_idx";
+        setup_decoy_index(&rt, &pool, SCHEMA, IDX);
+
+        {
+            let client = rt.block_on(pool.get()).unwrap();
+            rt.block_on(async {
+                client
+                    .execute(
+                        "DELETE FROM pgindexai.known_indexes WHERE schema_name = $1",
+                        &[&SCHEMA],
+                    )
+                    .await
+                    .unwrap();
+            });
+        }
+
+        // The server has been up for a long time (the uptime gate would
+        // pass) — but the daemon has NEVER seen this index: its clock
+        // starts now, so it must not be eligible (window: 60min).
+        let first = rt
+            .block_on(track_unused_indexes(
+                &pool,
+                &[(SCHEMA.to_string(), IDX.to_string())],
+                60,
+            ))
+            .expect("track (first observation) must succeed");
+        assert!(
+            first.is_empty(),
+            "a never-before-seen index must NOT be a DROP candidate \
+             (window: 60min); got {first:?}"
+        );
+
+        // Second observation, still within the window: not eligible.
+        let second = rt
+            .block_on(track_unused_indexes(
+                &pool,
+                &[(SCHEMA.to_string(), IDX.to_string())],
+                60,
+            ))
+            .expect("track (second observation) must succeed");
+        assert!(
+            second.is_empty(),
+            "within the window the index must stay ineligible; got {second:?}"
+        );
+
+        // The clock must exist and be fresh (started at first sight).
+        let fresh: bool = rt.block_on(async {
+            let client = pool.get().await.unwrap();
+            client
+                .query_one(
+                    "SELECT first_seen >= now() - interval '1 minute' \
+                     FROM pgindexai.known_indexes \
+                     WHERE schema_name = $1 AND index_name = $2",
+                    &[&SCHEMA, &IDX],
+                )
+                .await
+                .expect("the first observation must have been recorded")
+                .get(0)
+        });
+        assert!(fresh, "first_seen must be the first-observation time");
+
+        cleanup_obs(&rt, &pool, SCHEMA);
+    }
+
+    #[test]
+    fn test_index_eligible_after_window_elapsed_live() {
+        let _lock = OBS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let Some((rt, pool)) = obs_test_pool() else {
+            eprintln!("SKIP test_index_eligible_after_window_elapsed_live: no local PostgreSQL");
+            return;
+        };
+        const SCHEMA: &str = "x9b";
+        const IDX: &str = "x9b_decoy_idx";
+        setup_decoy_index(&rt, &pool, SCHEMA, IDX);
+
+        // First observation (clock starts now) — not eligible yet.
+        rt.block_on(track_unused_indexes(
+            &pool,
+            &[(SCHEMA.to_string(), IDX.to_string())],
+            60,
+        ))
+        .expect("track (first observation) must succeed");
+
+        // Simulate the window elapsing without waiting: backdate the clock.
+        rt.block_on(async {
+            let client = pool.get().await.unwrap();
+            client
+                .execute(
+                    "UPDATE pgindexai.known_indexes \
+                     SET first_seen = now() - interval '2 hours' \
+                     WHERE schema_name = $1 AND index_name = $2",
+                    &[&SCHEMA, &IDX],
+                )
+                .await
+                .unwrap();
+        });
+
+        // … and the index has now been observed unused for > the window.
+        let eligible = rt
+            .block_on(track_unused_indexes(
+                &pool,
+                &[(SCHEMA.to_string(), IDX.to_string())],
+                60,
+            ))
+            .expect("track (window elapsed) must succeed");
+        assert!(
+            eligible
+                .iter()
+                .any(|t| t.schemaname == SCHEMA && t.indexname == IDX),
+            "observed unused for 2h > 60min window: the index must be eligible; got {eligible:?}"
+        );
+
+        // The reported clock must be the backdated one (~2h ago), not now.
+        let within: bool = rt.block_on(async {
+            let client = pool.get().await.unwrap();
+            client
+                .query_one(
+                    "SELECT first_seen BETWEEN now() - interval '3 hours' \
+                                    AND now() - interval '1 hour' \
+                     FROM pgindexai.known_indexes \
+                     WHERE schema_name = $1 AND index_name = $2",
+                    &[&SCHEMA, &IDX],
+                )
+                .await
+                .expect("the clock must still exist")
+                .get(0)
+        });
+        assert!(within, "first_seen must be preserved across observations");
+
+        cleanup_obs(&rt, &pool, SCHEMA);
+    }
+
+    #[test]
+    fn test_clock_resets_when_index_reappears_live() {
+        let _lock = OBS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let Some((rt, pool)) = obs_test_pool() else {
+            eprintln!("SKIP test_clock_resets_when_index_reappears_live: no local PostgreSQL");
+            return;
+        };
+        const SCHEMA: &str = "x9c";
+        const IDX: &str = "x9c_decoy_idx";
+        setup_decoy_index(&rt, &pool, SCHEMA, IDX);
+
+        // First observation, then backdate the clock to a "5-day streak".
+        rt.block_on(track_unused_indexes(
+            &pool,
+            &[(SCHEMA.to_string(), IDX.to_string())],
+            60,
+        ))
+        .expect("track (first observation) must succeed");
+        rt.block_on(async {
+            let client = pool.get().await.unwrap();
+            client
+                .execute(
+                    "UPDATE pgindexai.known_indexes \
+                     SET first_seen = now() - interval '5 days' \
+                     WHERE schema_name = $1 AND index_name = $2",
+                    &[&SCHEMA, &IDX],
+                )
+                .await
+                .unwrap();
+        });
+
+        // The index stops being unused (it gets scanned) → its clock is dropped.
+        rt.block_on(track_unused_indexes(&pool, &[], 60))
+            .expect("track (empty candidates) must succeed");
+        let count: i64 = rt.block_on(async {
+            let client = pool.get().await.unwrap();
+            client
+                .query_one(
+                    "SELECT count(*) FROM pgindexai.known_indexes WHERE schema_name = $1",
+                    &[&SCHEMA],
+                )
+                .await
+                .unwrap()
+                .get(0)
+        });
+        assert_eq!(
+            count, 0,
+            "an index that is no longer unused must lose its observation clock"
+        );
+
+        // It becomes unused AGAIN: a fresh clock, NOT the stale 5-day one.
+        let again = rt
+            .block_on(track_unused_indexes(
+                &pool,
+                &[(SCHEMA.to_string(), IDX.to_string())],
+                60,
+            ))
+            .expect("track (re-observation) must succeed");
+        assert!(
+            again.is_empty(),
+            "a reappearing index must NOT be immediately eligible — the stale \
+             5-day clock must have been discarded; got {again:?}"
+        );
+        let fresh: bool = rt.block_on(async {
+            let client = pool.get().await.unwrap();
+            client
+                .query_one(
+                    "SELECT first_seen >= now() - interval '1 minute' \
+                     FROM pgindexai.known_indexes \
+                     WHERE schema_name = $1 AND index_name = $2",
+                    &[&SCHEMA, &IDX],
+                )
+                .await
+                .expect("a fresh clock must have been recorded")
+                .get(0)
+        });
+        assert!(fresh, "first_seen must restart at the new observation");
+
+        cleanup_obs(&rt, &pool, SCHEMA);
+    }
+
+    #[test]
+    fn test_stale_gap_resets_clock_live() {
+        let _lock = OBS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let Some((rt, pool)) = obs_test_pool() else {
+            eprintln!("SKIP test_stale_gap_resets_clock_live: no local PostgreSQL");
+            return;
+        };
+        const SCHEMA: &str = "x9d";
+        const IDX: &str = "x9d_decoy_idx";
+        setup_decoy_index(&rt, &pool, SCHEMA, IDX);
+
+        // First observation, then simulate a daemon outage: the last
+        // observation is 10 days old (both timestamps backdated).
+        rt.block_on(track_unused_indexes(
+            &pool,
+            &[(SCHEMA.to_string(), IDX.to_string())],
+            60,
+        ))
+        .expect("track (first observation) must succeed");
+        rt.block_on(async {
+            let client = pool.get().await.unwrap();
+            client
+                .execute(
+                    "UPDATE pgindexai.known_indexes \
+                     SET first_seen = now() - interval '10 days', \
+                         last_seen  = now() - interval '10 days' \
+                     WHERE schema_name = $1 AND index_name = $2",
+                    &[&SCHEMA, &IDX],
+                )
+                .await
+                .unwrap();
+        });
+
+        // An observation gap longer than the window breaks the streak:
+        // the clock restarts, so the index is NOT eligible — even though
+        // a stale first_seen alone would make it so.
+        let still = rt
+            .block_on(track_unused_indexes(
+                &pool,
+                &[(SCHEMA.to_string(), IDX.to_string())],
+                60,
+            ))
+            .expect("track (stale gap) must succeed");
+        assert!(
+            still.is_empty(),
+            "an observation gap > window must invalidate the streak; got {still:?}"
+        );
+        let fresh: bool = rt.block_on(async {
+            let client = pool.get().await.unwrap();
+            client
+                .query_one(
+                    "SELECT first_seen >= now() - interval '1 minute' \
+                     FROM pgindexai.known_indexes \
+                     WHERE schema_name = $1 AND index_name = $2",
+                    &[&SCHEMA, &IDX],
+                )
+                .await
+                .expect("the clock must have been reset")
+                .get(0)
+        });
+        assert!(fresh, "first_seen must restart after a stale gap");
+
+        cleanup_obs(&rt, &pool, SCHEMA);
     }
 
     #[test]

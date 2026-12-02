@@ -85,6 +85,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   database holds a same-named table with a sargable workload — it must
   produce no proposal in the managed database (the test fails without
   the filter and passes with it).
+- **A brand-new unused index is no longer instantly DROP-eligible**
+  (CodeQL CWE-841): the "unused" gate only compared SERVER uptime
+  against the window — but the `pg_stat_*` counters of an index created
+  after startup (or whose statistics were just reset) start at zero,
+  so on a long-running server it was immediately "unused for the full
+  window" and a `DROP INDEX` candidate the moment Laya approved. The
+  daemon now keeps a per-index observation clock in the managed
+  database (`pgindexai.known_indexes`): each zero-scan index is
+  recorded from its FIRST sight, the streak survives observation gaps
+  only up to the window (a gap longer than the window — daemon down,
+  index dropped and recreated — restarts the clock), and the clock is
+  dropped when the index stops being unused. `analyze_unused` now
+  proposes a DROP only for indexes observed unused for the full
+  `thresholds.unused_minutes` window; the global uptime gate stays as
+  defense in depth, and the proposal reason now reports the actual
+  observation start. Tracking covers the FULL zero-scan set (not just
+  the proposal budget) so out-of-budget indexes keep their clocks.
+  Four live regression tests (new index ineligible at first sight,
+  eligible once the window has elapsed, clock dropped and restarted on
+  re-appearance, stale gap resets the streak) — each verified to FAIL
+  with the corresponding logic disabled and PASS with it.
 
 ## [0.4.1] - 2026-11-30
 
