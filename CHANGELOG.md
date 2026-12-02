@@ -30,6 +30,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rides in the payload: the bearer token is a header, never part of the
   body.
 
+### Fixed
+
+- **CI least privilege** (CodeQL `actions/missing-workflow-permissions`,
+  4 alerts): `ci.yml` now sets an explicit `permissions: contents: read`
+  block — the `GITHUB_TOKEN` no longer inherits the repository's default
+  scopes. CI only reads the repository (checkout, cargo, shellcheck).
+- **Daemon panic on invalid-index cleanup** (CodeQL CWE-704):
+  `cleanup_invalid_indexes` read the invalid index's OID as `i32` — a
+  `Row::get` type-mismatch panic in tokio-postgres, triggered exactly
+  when the cleanup runs (a failed or timed-out
+  `CREATE/REINDEX CONCURRENTLY`), taking the daemon down and leaving the
+  invalid index behind. Now read as `u32` (OID), the type
+  `pg_drop_index` expects.
+- **Out-of-range Laya confidence fails closed** (CodeQL CWE-20):
+  `LayaClient::decision()` now validates `confidence ∈ [0,1]` and
+  returns `InvalidResponse`, so the proposal is skipped at the single
+  choke point. Previously only the caller's lower bound (`confidence
+  >= min_confidence`) was checked — an incoherent `choice=1` with
+  confidence `2.0` would pass it and the DDL would run; `NaN` would
+  pass it too (every `<`/`>` comparison is false). The range check also
+  rejects `NaN`. Regression test via the pinned-TLS mock responder.
+
 ## [0.4.1] - 2026-11-30
 
 ### Added

@@ -144,6 +144,22 @@ impl LayaClient {
                 .map_err(|e| LayaError::Http(format!("read error: {e}")))?;
             let response: LayaResponse =
                 serde_json::from_str(&body).map_err(|e| LayaError::Deserialize(body.clone(), e))?;
+            // CWE-20: a structurally valid response can still carry an
+            // INCOHERENT confidence (e.g. 2.0 or NaN). The policy floor
+            // (`thresholds.min_confidence`) is enforced by the caller; the
+            // structural bound [0,1] belongs here — the single choke point —
+            // so no decision can ever be taken on a value outside the valid
+            // range. (deep_health has the same check; this extends it to the
+            // real decision path, where a `choice=1` with confidence 2.0
+            // used to pass the `confidence >= min_confidence` test and run
+            // the DDL.) `contains` on a range also rejects NaN, which would
+            // otherwise slip through every `<`/`>` comparison.
+            let confidence = response.answers.action.confidence;
+            if !(0.0..=1.0).contains(&confidence) {
+                return Err(LayaError::InvalidResponse(format!(
+                    "confidence {confidence} outside [0,1] — decision refused (incoherent Laya answer)"
+                )));
+            }
             Ok(response)
         } else {
             let status = resp.status().as_u16();
@@ -214,7 +230,8 @@ mod tests {
     /// binary): terminates TLS with a fresh self-signed cert (same
     /// construction as laya-tls-proxy), reads one request, records the
     /// `Authorization` header, and replies either 200 (a structurally valid
-    /// LayaResponse) or 401.
+    /// LayaResponse — or, with `invalid_confidence`, one whose confidence is
+    /// out of [0,1]) or 401.
     ///
     /// Returns `(base_url, spki_pin_hex, handle)` — joining the handle
     /// yields the captured Authorization header (`None` when absent).
@@ -222,6 +239,7 @@ mod tests {
     /// handshake — the transport is the real pinned path.
     async fn mock_laya_tls(
         reject_401: bool,
+        invalid_confidence: bool,
     ) -> (String, String, tokio::task::JoinHandle<Option<String>>) {
         let (cert, pkcs8, pin) = pin::testcert::generate();
         let pin_hex: String = pin.iter().map(|b| format!("{b:02x}")).collect();
@@ -293,6 +311,13 @@ mod tests {
                     "401 Unauthorized",
                     r#"{"error":"Invalid or missing bearer token"}"#,
                 )
+            } else if invalid_confidence {
+                // CWE-20: structurally valid JSON, incoherent confidence —
+                // the response `decision()` must REFUSE.
+                (
+                    "200 OK",
+                    r#"{"answers":{"action":{"choice":"1","confidence":2.0}}}"#,
+                )
             } else {
                 (
                     "200 OK",
@@ -322,7 +347,7 @@ mod tests {
     /// v0.4.0: the call now travels the pinned TLS transport.
     #[tokio::test]
     async fn test_decision_sends_bearer_header() {
-        let (addr, pin_hex, handle) = mock_laya_tls(false).await;
+        let (addr, pin_hex, handle) = mock_laya_tls(false, false).await;
         let client = LayaClient::new(&addr, 5, Some("test-key-123".to_string()), Some(&pin_hex))
             .expect("client must build with a well-formed pin");
         let resp = client
@@ -346,7 +371,7 @@ mod tests {
     /// daemon warns at startup).
     #[tokio::test]
     async fn test_decision_without_key_sends_no_auth_header() {
-        let (addr, pin_hex, handle) = mock_laya_tls(false).await;
+        let (addr, pin_hex, handle) = mock_laya_tls(false, false).await;
         let client = LayaClient::new(&addr, 5, None, Some(&pin_hex))
             .expect("client must build with a well-formed pin");
         let resp = client
@@ -366,7 +391,7 @@ mod tests {
     /// channel the daemon cannot authenticate.
     #[tokio::test]
     async fn test_401_maps_to_unauthorized_fail_closed() {
-        let (addr, pin_hex, handle) = mock_laya_tls(true).await;
+        let (addr, pin_hex, handle) = mock_laya_tls(true, false).await;
         let client = LayaClient::new(&addr, 5, Some("wrong-key".to_string()), Some(&pin_hex))
             .expect("client must build with a well-formed pin");
         let err = client
@@ -376,6 +401,27 @@ mod tests {
         assert!(
             matches!(err, LayaError::Unauthorized),
             "401 must map to Unauthorized (fail-closed), got: {err:?}"
+        );
+        let _ = handle.await;
+    }
+
+    /// CWE-20: a 200 response with an OUT-OF-RANGE confidence (2.0) must be
+    /// refused at the choke point — `decision()` returns
+    /// `LayaError::InvalidResponse`, so the caller's Err branch skips the
+    /// proposal. Before this check, `choice=1` with confidence 2.0 passed
+    /// the caller's `confidence >= min_confidence` test and the DDL ran.
+    #[tokio::test]
+    async fn test_decision_refuses_out_of_range_confidence() {
+        let (addr, pin_hex, handle) = mock_laya_tls(false, true).await;
+        let client = LayaClient::new(&addr, 5, Some("test-key-123".to_string()), Some(&pin_hex))
+            .expect("client must build with a well-formed pin");
+        let err = client
+            .decision(&LayaClient::build_payload("state", HashMap::new()))
+            .await
+            .expect_err("an incoherent confidence must be refused, never a decision");
+        assert!(
+            matches!(err, LayaError::InvalidResponse(_)),
+            "out-of-range confidence must map to InvalidResponse, got: {err:?}"
         );
         let _ = handle.await;
     }
