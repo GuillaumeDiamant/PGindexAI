@@ -59,9 +59,22 @@ command -v psql >/dev/null 2>&1 \
 PSQL=()
 try_psql() { timeout 10 "$@" -tAc "SELECT 1" </dev/null >/dev/null 2>&1; }
 
+# psql_env CMD [ARGS...] — run a command with PGPASSWORD in the ENVIRONMENT,
+# never in argv (CWE-214): the shell prefix assignment puts the value in
+# envp, where `ps` / /proc/*/cmdline cannot see it. The previous form —
+# `env PGPASSWORD=…` as the first element of the command array — left it in
+# the argv, readable by any local user until the exec.
+psql_env() {
+    if [[ -n "${PGPASSWORD:-}" ]]; then
+        PGPASSWORD="$PGPASSWORD" "$@"
+    else
+        "$@"
+    fi
+}
+
 if [[ -n "${PGPASSWORD:-}" ]]; then
-    if try_psql env PGPASSWORD="$PGPASSWORD" psql -U "$POSTGRES_USER"; then
-        PSQL=(env PGPASSWORD="$PGPASSWORD" psql -U "$POSTGRES_USER")
+    if psql_env timeout 10 psql -U "$POSTGRES_USER" -tAc "SELECT 1" </dev/null >/dev/null 2>&1; then
+        PSQL=(psql -U "$POSTGRES_USER")
     fi
 fi
 if [[ ${#PSQL[@]} -eq 0 ]] && [[ "$(id -un)" == "$POSTGRES_USER" ]]; then
@@ -79,9 +92,9 @@ fi
     || fail "cannot reach PostgreSQL as '$POSTGRES_USER' (tried: password, sudo peer, direct). Fix pg_hba.conf or set PGPASSWORD, then re-run."
 
 # run_sql DB SQL_TEXT — one statement, ON_ERROR_STOP, unadorned output (-tA)
-run_sql() { "${PSQL[@]}" -v ON_ERROR_STOP=1 -d "$1" -tAc "$2"; }
+run_sql() { psql_env "${PSQL[@]}" -v ON_ERROR_STOP=1 -d "$1" -tAc "$2"; }
 # run_sql_file DB SQL_FILE — whole file on stdin, ON_ERROR_STOP
-run_sql_file() { "${PSQL[@]}" -v ON_ERROR_STOP=1 -d "$1" < "$2"; }
+run_sql_file() { psql_env "${PSQL[@]}" -v ON_ERROR_STOP=1 -d "$1" < "$2"; }
 
 on_abort() {
     trap - INT TERM

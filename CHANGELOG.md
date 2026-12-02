@@ -51,6 +51,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confidence `2.0` would pass it and the DDL would run; `NaN` would
   pass it too (every `<`/`>` comparison is false). The range check also
   rejects `NaN`. Regression test via the pinned-TLS mock responder.
+- **Installer no longer exposes the connection password in argv**
+  (CodeQL CWE-214): `install.sh` (demo phases) and `sql/rerun_demo.sh`
+  built their psql command as `env PGPASSWORD=… psql …` inside a command
+  array — the password was part of the `env` process's ARGV, readable by
+  any local user via `ps` or `/proc/*/cmdline` between the two execs.
+  A new `psql_env` helper applies the password as a shell prefix
+  assignment at run time, so it travels in envp only (invisible to
+  `ps`/proc cmdline); peer mode runs unchanged. Behaviorally verified
+  with a fake `psql`/`env` pair: the new path records a clean argv with
+  the secret present only in the environment, while the same probe
+  against the old pattern captures the secret in argv.
 - **Cross-database SARGable workload can no longer steer the daemon**
   (CodeQL CWE-441): `get_missing_sargable_indexes` read
   `pg_stat_statements` without restricting `s.dbid` — the view is
