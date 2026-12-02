@@ -108,6 +108,15 @@ impl LayaClient {
     /// Send a decision question to Laya
     pub async fn decision(&self, payload: &LayaPayload) -> Result<LayaResponse, LayaError> {
         let url = format!("{}/v1/systemone", self.base_url);
+        // Audit of the REQUEST side (the response is logged by the caller).
+        // `debug` level by design: the payload is fully deterministic (state
+        // + fixed two-option criteria), so it is only needed when tracing
+        // why a given answer was produced. No secret rides in the payload —
+        // the bearer token is a header, never part of the body.
+        debug!(
+            "Laya request: {}",
+            serde_json::to_string(payload).unwrap_or_else(|e| format!("<unserializable: {e}>"))
+        );
         let mut request = self.client.post(&url).json(payload);
         // CWE-306 (v0.3.3): authenticate the channel. When a key is
         // configured it is sent on EVERY decision call — Laya (LAYA_API_KEY)
