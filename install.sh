@@ -366,6 +366,21 @@ pg_psql() {
     fi
 }
 
+# psql_env CMD [ARGS...] — run a psql command with the connection password in
+# the ENVIRONMENT, never in argv. In password mode PGPASSWORD is applied as a
+# shell prefix assignment (`PGPASSWORD=… psql …`): the value reaches psql via
+# envp, where it is invisible to `ps` and /proc/*/cmdline. The previous form
+# — `env PGPASSWORD=…` as the first element of a command array — put the
+# value in the command's ARGV, readable by any local user until the exec
+# (CWE-214). Peer mode: the command runs unchanged.
+psql_env() {
+    if [[ -n "$PG_PASSWORD" ]]; then
+        PGPASSWORD="$PG_PASSWORD" "$@"
+    else
+        "$@"
+    fi
+}
+
 # psql_stdin "SQL" [psql options...] — runs the SQL via STDIN, not as
 # a command argument: a sensitive value (password) never goes
 # through the local process list (`ps`) EVER.
@@ -399,15 +414,18 @@ psql_stdin() {
 demo_psql() {
     local label="$1" file="$2" log_dir
     local -a cmd
-    if command -v stdbuf >/dev/null 2>&1; then
-        if [[ -n "$PG_PASSWORD" ]]; then
-            cmd=(env PGPASSWORD="$PG_PASSWORD" stdbuf -oL psql -U "$POSTGRES_USER")
+    # NOTE (CWE-214): the array holds the COMMAND ONLY — never `env
+    # PGPASSWORD=…`. The password is applied at run time by `psql_env` as a
+    # shell prefix assignment, so it stays in envp and out of argv.
+    if [[ -n "$PG_PASSWORD" ]]; then
+        if command -v stdbuf >/dev/null 2>&1; then
+            cmd=(stdbuf -oL psql -U "$POSTGRES_USER")
         else
-            cmd=(sudo -u "$POSTGRES_USER" stdbuf -oL psql)
+            cmd=(psql -U "$POSTGRES_USER")
         fi
     else
-        if [[ -n "$PG_PASSWORD" ]]; then
-            cmd=(env PGPASSWORD="$PG_PASSWORD" psql -U "$POSTGRES_USER")
+        if command -v stdbuf >/dev/null 2>&1; then
+            cmd=(sudo -u "$POSTGRES_USER" stdbuf -oL psql)
         else
             cmd=(sudo -u "$POSTGRES_USER" psql)
         fi
@@ -451,9 +469,9 @@ demo_psql() {
     if [[ ! -t 1 ]]; then
         local rc=0
         if [[ $use_tee -eq 1 ]]; then
-            "${cmd[@]}" -v ON_ERROR_STOP=1 -d "$TARGET_DB" < "$file" 2>&1 | tee -a "$DEMO_LOG" | "${filt[@]}" || rc=$?
+            psql_env "${cmd[@]}" -v ON_ERROR_STOP=1 -d "$TARGET_DB" < "$file" 2>&1 | tee -a "$DEMO_LOG" | "${filt[@]}" || rc=$?
         else
-            "${cmd[@]}" -v ON_ERROR_STOP=1 -d "$TARGET_DB" < "$file" 2>&1 | "${filt[@]}" || rc=$?
+            psql_env "${cmd[@]}" -v ON_ERROR_STOP=1 -d "$TARGET_DB" < "$file" 2>&1 | "${filt[@]}" || rc=$?
         fi
         _demo_section_close "$label" "$(_demo_mmss $(( $(date +%s) - t_start )))" "$rc" "$use_tee"
         if [[ "$rc" -eq 0 ]]; then
@@ -484,13 +502,13 @@ demo_psql() {
     if [[ $use_tee -eq 1 ]]; then
         (
             rc=0
-            "${cmd[@]}" -v ON_ERROR_STOP=1 -d "$TARGET_DB" < "$file" 2>&1 | tee -a "$DEMO_LOG" | "${filt[@]}" > "$fifo" || rc=$?
+            psql_env "${cmd[@]}" -v ON_ERROR_STOP=1 -d "$TARGET_DB" < "$file" 2>&1 | tee -a "$DEMO_LOG" | "${filt[@]}" > "$fifo" || rc=$?
             printf '%s\n' "$rc" > "$rcfile"
         ) &
     else
         (
             rc=0
-            "${cmd[@]}" -v ON_ERROR_STOP=1 -d "$TARGET_DB" < "$file" 2>&1 | "${filt[@]}" > "$fifo" || rc=$?
+            psql_env "${cmd[@]}" -v ON_ERROR_STOP=1 -d "$TARGET_DB" < "$file" 2>&1 | "${filt[@]}" > "$fifo" || rc=$?
             printf '%s\n' "$rc" > "$rcfile"
         ) &
     fi
