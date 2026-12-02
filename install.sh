@@ -1710,6 +1710,7 @@ Restart=always
 RestartSec=10
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=HOME=$TARGET_HOME
+# Environment=RUST_LOG=info,pgindexai::laya=debug
 
 # Resources
 MemoryMax=512M
