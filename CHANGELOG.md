@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Demo tooling**: new `sql/rerun_demo.sh` — one command to reset and
+  replay the demo after a previous install: drops `pgindexai_demo`
+  (terminating its sessions first), rebuilds it (`demo_schema.sql`) and
+  replays the 9-phase workload (`demo_workload.sql`), then prints a
+  table/row/index summary. It talks to PostgreSQL as the superuser with
+  the same modes as `install.sh` (`PGPASSWORD`, `sudo -u postgres`, or
+  direct `psql -U postgres`) and picks the first one that answers; the
+  SQL files are fed to psql on STDIN so peer mode works even when the
+  `postgres` OS user cannot read the caller's home. Documented in
+  `sql/README.md`; added to the CI shellcheck scope.
+
 - **Logging**: the request payload sent to Laya is now traced at `debug`
   level in `LayaClient::decision()` (`Laya request: {"state": …,
   "questions": …}`, `src/laya/mod.rs`) — visible with

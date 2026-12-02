@@ -11,6 +11,7 @@ required. Everything here is safe to run repeatedly: it creates its own
 |--------------------|--------------|
 | `demo_schema.sql`  | Creates the `pgindexai_demo` database, **7 tables** (≈ 782k rows — including the GIN/GIST candidates `events` and `bookings`) and **23 indexes**, and enables `pg_stat_statements` + `pgstattuple`. |
 | `demo_workload.sql`| **9 phases** of realistic queries + heavy DML that put the 3 detectors in a position to find something, including a **GIN/GIST workload** (jsonb containment, array overlap, range containment). |
+| `rerun_demo.sh`    | **Reset + replay** after a previous install: drops `pgindexai_demo`, rebuilds it and replays the workload in one command (see [Resetting the demo](#resetting-the-demo-start-over)). |
 | `pgindexai.test.yaml` | Ready-to-use test config (peer-auth `postgres` user, lowered thresholds, no log file). |
 
 ## What the demo lets you verify
@@ -74,6 +75,10 @@ are working** — the test is a success. (Detector #2, fragmentation, is
 timing-dependent and may legitimately not fire right after a fresh load — see
 [Triggering the fragmentation detector](#triggering-the-fragmentation-detector).)
 In all cases you have **not** modified the database.
+
+> Already installed? `sql/rerun_demo.sh` drops the demo database, rebuilds it
+> and replays the workload in one go —
+> [Resetting the demo](#resetting-the-demo-start-over).
 
 ---
 
@@ -424,7 +429,23 @@ workloads receive no proposal).
 ## Resetting the demo (start over)
 
 The demo is idempotent for the tables it drops, but `customers` is **not** in
-that list — so the clean way to reset is to drop the database and reload:
+that list — so the clean way to reset is to drop the database and reload.
+One command does the whole job (works from anywhere in the repo):
+
+```bash
+sql/rerun_demo.sh
+```
+
+It disconnects the sessions attached to `pgindexai_demo` (else the DROP is
+blocked), drops the database, rebuilds it (`demo_schema.sql`) and replays the
+workload (`demo_workload.sql`), then prints a table/row/index summary.
+Because `pg_stat_statements` starts from zero again, a
+`pgindexai run --dry-run -c sql/pgindexai.test.yaml` right after reproduces
+the fresh-install proposals. It talks to PostgreSQL as the superuser with the
+same modes as `install.sh` — `PGPASSWORD`, `sudo -u postgres`, or direct
+`psql -U postgres` — and picks the first one that works.
+
+The manual equivalent, if you prefer:
 
 ```bash
 # 1. Disconnect any session holding the database (required, else DROP is blocked)
