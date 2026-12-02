@@ -51,6 +51,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confidence `2.0` would pass it and the DDL would run; `NaN` would
   pass it too (every `<`/`>` comparison is false). The range check also
   rejects `NaN`. Regression test via the pinned-TLS mock responder.
+- **Cross-database SARGable workload can no longer steer the daemon**
+  (CodeQL CWE-441): `get_missing_sargable_indexes` read
+  `pg_stat_statements` without restricting `s.dbid` — the view is
+  cluster-wide, so a sargable query executed in ANOTHER database would
+  be parsed, its unqualified table name resolved against this database's
+  catalog, and (when a same-named table exists here) a `CREATE INDEX`
+  proposal generated on OUR table with the daemon's own privileges, from
+  a workload that never touched it. The candidate query now filters
+  `s.dbid = current_database()`. Live regression test: a second
+  database holds a same-named table with a sargable workload — it must
+  produce no proposal in the managed database (the test fails without
+  the filter and passes with it).
 
 ## [0.4.1] - 2026-11-30
 

@@ -643,6 +643,11 @@ pub async fn get_missing_sargable_indexes(
                   AND s.query !~* $1
                   AND s.query !~* $2
                   AND s.query <> $5
+                  AND s.dbid = (
+                      SELECT oid
+                      FROM pg_catalog.pg_database
+                      WHERE datname = current_database()
+                  )
                 ORDER BY (s.calls * GREATEST(s.mean_exec_time, 0.1)) DESC
                 LIMIT $4
                 "#
@@ -2080,6 +2085,182 @@ mod tests {
             "SELECT id, customer_id FROM orders WHERE shipping_method = $1"
         ));
         assert!(!excluded("SELECT c.name FROM customers c JOIN orders o ON o.customer_id = c.id WHERE o.status = $1"));
+    }
+
+    #[test]
+    fn test_sargable_dbid_filter_excludes_other_databases_live() {
+        // CWE-441 (CodeQL #6): `pg_stat_statements` is CLUSTER-WIDE — every
+        // row carries a `dbid`. Without the `s.dbid = current_database()`
+        // filter, a sargable query executed in ANOTHER database on the same
+        // cluster would be parsed here, its unqualified table name resolved
+        // against THIS database's catalog, and — when a same-named table
+        // exists here — a CREATE INDEX proposal generated on OUR table, with
+        // the daemon's own privileges, from a workload that never touched it.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pool = rt.block_on(async {
+            let mut c = deadpool_postgres::Config::new();
+            c.host = Some("/var/run/postgresql".to_string());
+            c.port = Some(5432);
+            c.user = Some("postgres".to_string());
+            c.dbname = Some(test_db());
+            c.create_pool(
+                Some(deadpool_postgres::Runtime::Tokio1),
+                tokio_postgres::NoTls,
+            )
+            .ok()
+        });
+        let Some(pool) = pool else {
+            eprintln!(
+                "SKIP test_sargable_dbid_filter_excludes_other_databases_live: no local PostgreSQL"
+            );
+            return;
+        };
+        if rt.block_on(pool.get()).is_err() {
+            eprintln!(
+                "SKIP test_sargable_dbid_filter_excludes_other_databases_live: PostgreSQL not reachable"
+            );
+            return;
+        };
+
+        const XDB: &str = "pgindexai_xdb";
+        const DECOY: &str = "x6_decoy_tbl";
+
+        // ── Setup: a second database holding a same-named table with a
+        // sargable workload, plus the same-named table HERE (the bait). ──
+        {
+            let client = rt.block_on(pool.get()).unwrap();
+            rt.block_on(async {
+                client
+                    .execute("DROP DATABASE IF EXISTS pgindexai_xdb", &[])
+                    .await
+                    .unwrap();
+                client
+                    .execute("CREATE DATABASE pgindexai_xdb", &[])
+                    .await
+                    .unwrap();
+            });
+        }
+        {
+            let mut c = deadpool_postgres::Config::new();
+            c.host = Some("/var/run/postgresql".to_string());
+            c.port = Some(5432);
+            c.user = Some("postgres".to_string());
+            c.dbname = Some(XDB.to_string());
+            let xdb_pool = c
+                .create_pool(
+                    Some(deadpool_postgres::Runtime::Tokio1),
+                    tokio_postgres::NoTls,
+                )
+                .expect("create xdb pool");
+            let xc = rt.block_on(xdb_pool.get()).unwrap();
+            rt.block_on(async {
+                xc.execute("CREATE TABLE x6_decoy_tbl (x int)", &[])
+                    .await
+                    .unwrap();
+                for _ in 0..3 {
+                    xc.execute("SELECT x FROM x6_decoy_tbl WHERE x = 5", &[])
+                        .await
+                        .unwrap();
+                }
+            });
+            // pool dropped here → connections closed before DROP DATABASE
+        }
+        let bait_existed = rt.block_on(async {
+            let client = pool.get().await.unwrap();
+            client
+                .query_one(
+                    "SELECT 1 FROM pg_catalog.pg_class c \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE c.relname = $1 AND n.nspname = 'public'",
+                    &[&DECOY],
+                )
+                .await
+                .ok()
+                .is_some()
+        });
+        if !bait_existed {
+            let client = rt.block_on(pool.get()).unwrap();
+            rt.block_on(async {
+                client
+                    .execute("CREATE TABLE x6_decoy_tbl (x int)", &[])
+                    .await
+                    .unwrap();
+            });
+        }
+
+        // Pre-condition: the foreign workload IS visible cluster-wide from
+        // this database — otherwise the test could not discriminate at all.
+        // The candidate `LIMIT` must span the WHOLE cluster-wide pool: the
+        // decoy query is cheap, so its priority (calls × 0.1) would sit far
+        // below the demo workload's and a fixed `max_queries` would cut it
+        // before the dbid filter ever had a chance to act.
+        let (visible, max_queries) = rt.block_on(async {
+            let client = pool.get().await.unwrap();
+            let schema = extension_schema(&client, "pg_stat_statements")
+                .await
+                .expect("extension schema")
+                .expect("pg_stat_statements installed");
+            let visible: i64 = client
+                .query_one(
+                    &format!(
+                        "SELECT count(*) FROM {schema}.pg_stat_statements \
+                         WHERE query ILIKE $1",
+                    ),
+                    &[&format!("SELECT x FROM {DECOY} WHERE x = %")],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            let total: i64 = client
+                .query_one(
+                    &format!(
+                        "SELECT count(*) FROM {schema}.pg_stat_statements \
+                         WHERE calls >= 1",
+                    ),
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            (visible, total + 10)
+        });
+        assert!(
+            visible > 0,
+            "setup failed: the cross-database workload is not visible in \
+             pg_stat_statements (the test cannot discriminate)"
+        );
+
+        // ── Act ────────────────────────────────────────────────────────────
+        let missing = rt
+            .block_on(get_missing_sargable_indexes(&pool, &[], 1, max_queries))
+            .expect("get_missing_sargable_indexes must succeed");
+
+        // ── Assert: the foreign workload produced NO proposal here ────────
+        let decoy_hits: Vec<(String, String)> = missing
+            .iter()
+            .filter(|m| m.tablename == DECOY)
+            .map(|m| (m.schemaname.clone(), m.tablename.clone()))
+            .collect();
+        assert!(
+            decoy_hits.is_empty(),
+            "a workload from ANOTHER database must not produce a proposal on \
+             this database's same-named table; got: {decoy_hits:?}"
+        );
+
+        // ── Teardown ───────────────────────────────────────────────────────
+        let client = rt.block_on(pool.get()).unwrap();
+        rt.block_on(async {
+            if !bait_existed {
+                client
+                    .execute("DROP TABLE IF EXISTS x6_decoy_tbl", &[])
+                    .await
+                    .unwrap();
+            }
+            client
+                .execute("DROP DATABASE IF EXISTS pgindexai_xdb", &[])
+                .await
+                .unwrap();
+        });
     }
 
     #[test]
