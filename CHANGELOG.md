@@ -51,6 +51,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confidence `2.0` would pass it and the DDL would run; `NaN` would
   pass it too (every `<`/`>` comparison is false). The range check also
   rejects `NaN`. Regression test via the pinned-TLS mock responder.
+- **`analysis.schemas` now scopes the unused- and fragmentation analyses**
+  (CodeQL CWE-863): `get_unused_indexes` and `get_fragmented_indexes`
+  read `pg_stat_user_indexes` for ALL user schemas even when the
+  operator configured `analysis.schemas` — an index in an EXCLUDED
+  schema was still a DROP / REINDEX candidate, i.e. the daemon could act
+  on objects outside the management scope the config promised. Both
+  queries now apply the scope (`schemaname = ANY($1)`; empty list = all
+  non-system schemas, as before), mirroring `get_existing_indexes`.
+  Live regression tests with an out-of-scope decoy index: present in the
+  unscoped result, absent from the scoped one — verified to FAIL without
+  the filter and PASS with it.
 - **Installer no longer exposes the connection password in argv**
   (CodeQL CWE-214): `install.sh` (demo phases) and `sql/rerun_demo.sh`
   built their psql command as `env PGPASSWORD=… psql …` inside a command

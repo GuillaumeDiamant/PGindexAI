@@ -124,36 +124,71 @@ pub async fn observation_window_ok(
 
 /// Fetch the unused indexes (never scanned within the observation window).
 /// `max_rows` bounds the number of candidates (proposal budget per cycle).
+///
+/// `schemas` is the `analysis.schemas` scope (CWE-863): empty = all
+/// non-system schemas (default); non-empty = only these schemas. Without
+/// the filter, an index in a schema the operator EXCLUDED would still be a
+/// DROP candidate. `pg_stat_user_indexes` already excludes system schemas.
 pub async fn get_unused_indexes(
     pool: &Pool,
+    schemas: &[String],
     max_rows: i64,
 ) -> Result<Vec<UnusedIndexInfo>, Box<dyn std::error::Error + Sync + Send>> {
     let client = pool.get().await?;
 
-    let rows = client
-        .query(
-            r#"
-            SELECT
-                s.schemaname,
-                s.relname AS tablename,
-                s.indexrelname AS indexname,
-                pg_get_indexdef(s.indexrelid) AS indexdef,
-                COALESCE(s.idx_scan, 0) AS idx_scan,
-                pg_relation_size(s.indexrelid) AS size_bytes,
-                pg_postmaster_start_time() AS installed_at
-            FROM pg_stat_user_indexes s
-            JOIN pg_index i ON s.indexrelid = i.indexrelid
-            WHERE s.idx_scan = 0
-              AND s.idx_tup_read = 0
-              AND i.indisvalid = true
-              AND i.indisprimary = false
-              AND i.indisunique = false
-            ORDER BY pg_relation_size(s.indexrelid) DESC
-            LIMIT $1
-            "#,
-            &[&max_rows],
-        )
-        .await?;
+    let rows = if schemas.is_empty() {
+        // All non-system schemas
+        client
+            .query(
+                r#"
+                SELECT
+                    s.schemaname,
+                    s.relname AS tablename,
+                    s.indexrelname AS indexname,
+                    pg_get_indexdef(s.indexrelid) AS indexdef,
+                    COALESCE(s.idx_scan, 0) AS idx_scan,
+                    pg_relation_size(s.indexrelid) AS size_bytes,
+                    pg_postmaster_start_time() AS installed_at
+                FROM pg_stat_user_indexes s
+                JOIN pg_index i ON s.indexrelid = i.indexrelid
+                WHERE s.idx_scan = 0
+                  AND s.idx_tup_read = 0
+                  AND i.indisvalid = true
+                  AND i.indisprimary = false
+                  AND i.indisunique = false
+                ORDER BY pg_relation_size(s.indexrelid) DESC
+                LIMIT $1
+                "#,
+                &[&max_rows],
+            )
+            .await?
+    } else {
+        client
+            .query(
+                r#"
+                SELECT
+                    s.schemaname,
+                    s.relname AS tablename,
+                    s.indexrelname AS indexname,
+                    pg_get_indexdef(s.indexrelid) AS indexdef,
+                    COALESCE(s.idx_scan, 0) AS idx_scan,
+                    pg_relation_size(s.indexrelid) AS size_bytes,
+                    pg_postmaster_start_time() AS installed_at
+                FROM pg_stat_user_indexes s
+                JOIN pg_index i ON s.indexrelid = i.indexrelid
+                WHERE s.idx_scan = 0
+                  AND s.idx_tup_read = 0
+                  AND i.indisvalid = true
+                  AND i.indisprimary = false
+                  AND i.indisunique = false
+                  AND s.schemaname = ANY($1)
+                ORDER BY pg_relation_size(s.indexrelid) DESC
+                LIMIT $2
+                "#,
+                &[&schemas.to_vec(), &max_rows],
+            )
+            .await?
+    };
 
     let mut result = Vec::new();
     for row in &rows {
@@ -342,59 +377,117 @@ pub async fn extension_schema(
 ///
 /// `use_index_bloat = false` (or extension missing / probe failure) degrades
 /// gracefully to criterion 1 alone — the previous behavior.
+///
+/// `schemas` is the `analysis.schemas` scope (CWE-863): empty = all
+/// non-system schemas (default); non-empty = only these schemas. Without
+/// the filter, a bloated index in a schema the operator EXCLUDED would
+/// still be a REINDEX candidate. `pg_stat_user_indexes` already excludes
+/// system schemas.
 pub async fn get_fragmented_indexes(
     pool: &Pool,
+    schemas: &[String],
     max_rows: i64,
     use_index_bloat: bool,
 ) -> Result<Vec<FragmentationInfo>, Box<dyn std::error::Error + Sync + Send>> {
     let client = pool.get().await?;
 
-    let rows = client
-        .query(
-            r#"
-            WITH index_info AS (
+    let rows = if schemas.is_empty() {
+        // All non-system schemas
+        client
+            .query(
+                r#"
+                WITH index_info AS (
+                    SELECT
+                        s.schemaname,
+                        pi.indrelid AS table_oid,
+                        s.relname AS tablename,
+                        s.indexrelname AS indexname,
+                        s.indexrelid AS index_oid,
+                        pg_relation_size(s.indexrelid) / 8192 AS relpages,
+                        COALESCE(s.idx_scan, 0) AS idx_scan
+                    FROM pg_stat_user_indexes s
+                    JOIN pg_index pi ON s.indexrelid = pi.indexrelid
+                    JOIN pg_class pc ON s.indexrelid = pc.oid
+                    JOIN pg_am am ON pc.relam = am.oid
+                    WHERE am.amname = 'btree'
+                      AND pg_relation_size(s.indexrelid) > 0
+                ),
+                table_stats AS (
+                    SELECT
+                        c.oid,
+                        COALESCE(t.n_live_tup, 0) AS n_live_tup,
+                        COALESCE(t.n_dead_tup, 0) AS n_dead_tup,
+                        COALESCE(t.n_mod_since_analyze, 0) AS n_mod_since_analyze
+                    FROM pg_class c
+                    LEFT JOIN pg_stat_user_tables t ON c.oid = t.relid
+                )
                 SELECT
-                    s.schemaname,
-                    pi.indrelid AS table_oid,
-                    s.relname AS tablename,
-                    s.indexrelname AS indexname,
-                    s.indexrelid AS index_oid,
-                    pg_relation_size(s.indexrelid) / 8192 AS relpages,
-                    COALESCE(s.idx_scan, 0) AS idx_scan
-                FROM pg_stat_user_indexes s
-                JOIN pg_index pi ON s.indexrelid = pi.indexrelid
-                JOIN pg_class pc ON s.indexrelid = pc.oid
-                JOIN pg_am am ON pc.relam = am.oid
-                WHERE am.amname = 'btree'
-                  AND pg_relation_size(s.indexrelid) > 0
-            ),
-            table_stats AS (
-                SELECT
-                    c.oid,
-                    COALESCE(t.n_live_tup, 0) AS n_live_tup,
-                    COALESCE(t.n_dead_tup, 0) AS n_dead_tup,
-                    COALESCE(t.n_mod_since_analyze, 0) AS n_mod_since_analyze
-                FROM pg_class c
-                LEFT JOIN pg_stat_user_tables t ON c.oid = t.relid
+                    ii.schemaname,
+                    ii.tablename,
+                    ii.indexname,
+                    ii.index_oid,
+                    ii.relpages,
+                    ii.idx_scan,
+                    ts.n_live_tup,
+                    ts.n_dead_tup,
+                    ts.n_mod_since_analyze
+                FROM index_info ii
+                LEFT JOIN table_stats ts ON ts.oid = ii.table_oid
+                ORDER BY ii.relpages DESC
+                LIMIT $1
+                "#,
+                &[&max_rows],
             )
-            SELECT
-                ii.schemaname,
-                ii.tablename,
-                ii.indexname,
-                ii.index_oid,
-                ii.relpages,
-                ii.idx_scan,
-                ts.n_live_tup,
-                ts.n_dead_tup,
-                ts.n_mod_since_analyze
-            FROM index_info ii
-            LEFT JOIN table_stats ts ON ts.oid = ii.table_oid
-            ORDER BY ii.relpages DESC
-            LIMIT $1
-            "#,
-            &[&max_rows],
-        )
-        .await?;
+            .await?
+    } else {
+        client
+            .query(
+                r#"
+                WITH index_info AS (
+                    SELECT
+                        s.schemaname,
+                        pi.indrelid AS table_oid,
+                        s.relname AS tablename,
+                        s.indexrelname AS indexname,
+                        s.indexrelid AS index_oid,
+                        pg_relation_size(s.indexrelid) / 8192 AS relpages,
+                        COALESCE(s.idx_scan, 0) AS idx_scan
+                    FROM pg_stat_user_indexes s
+                    JOIN pg_index pi ON s.indexrelid = pi.indexrelid
+                    JOIN pg_class pc ON s.indexrelid = pc.oid
+                    JOIN pg_am am ON pc.relam = am.oid
+                    WHERE am.amname = 'btree'
+                      AND pg_relation_size(s.indexrelid) > 0
+                      AND s.schemaname = ANY($1)
+                ),
+                table_stats AS (
+                    SELECT
+                        c.oid,
+                        COALESCE(t.n_live_tup, 0) AS n_live_tup,
+                        COALESCE(t.n_dead_tup, 0) AS n_dead_tup,
+                        COALESCE(t.n_mod_since_analyze, 0) AS n_mod_since_analyze
+                    FROM pg_class c
+                    LEFT JOIN pg_stat_user_tables t ON c.oid = t.relid
+                )
+                SELECT
+                    ii.schemaname,
+                    ii.tablename,
+                    ii.indexname,
+                    ii.index_oid,
+                    ii.relpages,
+                    ii.idx_scan,
+                    ts.n_live_tup,
+                    ts.n_dead_tup,
+                    ts.n_mod_since_analyze
+                FROM index_info ii
+                LEFT JOIN table_stats ts ON ts.oid = ii.table_oid
+                ORDER BY ii.relpages DESC
+                LIMIT $2
+                "#,
+                &[&schemas.to_vec(), &max_rows],
+            )
+            .await?
+    };
 
     let mut result = Vec::new();
     // Once a pgstatindex probe fails (extension missing, permissions, ...),
@@ -2258,6 +2351,258 @@ mod tests {
             }
             client
                 .execute("DROP DATABASE IF EXISTS pgindexai_xdb", &[])
+                .await
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn test_unused_indexes_respect_schema_scope_live() {
+        // CWE-863 (CodeQL #5): `analysis.schemas` was NOT applied to the
+        // unused-index analysis — `get_unused_indexes` read
+        // `pg_stat_user_indexes` for ALL user schemas, so an index living
+        // in a schema the operator EXCLUDED from the scope was still a
+        // DROP candidate (and Laya could still approve dropping it).
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pool = rt.block_on(async {
+            let mut c = deadpool_postgres::Config::new();
+            c.host = Some("/var/run/postgresql".to_string());
+            c.port = Some(5432);
+            c.user = Some("postgres".to_string());
+            c.dbname = Some(test_db());
+            c.create_pool(
+                Some(deadpool_postgres::Runtime::Tokio1),
+                tokio_postgres::NoTls,
+            )
+            .ok()
+        });
+        let Some(pool) = pool else {
+            eprintln!("SKIP test_unused_indexes_respect_schema_scope_live: no local PostgreSQL");
+            return;
+        };
+        if rt.block_on(pool.get()).is_err() {
+            eprintln!(
+                "SKIP test_unused_indexes_respect_schema_scope_live: PostgreSQL not reachable"
+            );
+            return;
+        };
+
+        const SCHEMA: &str = "x5_unused_decoy";
+        const IDX: &str = "x5_unused_decoy_idx";
+
+        // ── Setup: an unused (never-scanned) non-unique btree index in a
+        // schema OUTSIDE the configured scope. ──
+        {
+            let client = rt.block_on(pool.get()).unwrap();
+            rt.block_on(async {
+                client
+                    .execute("DROP SCHEMA IF EXISTS x5_unused_decoy CASCADE", &[])
+                    .await
+                    .unwrap();
+                client
+                    .execute("CREATE SCHEMA x5_unused_decoy", &[])
+                    .await
+                    .unwrap();
+                client
+                    .execute("CREATE TABLE x5_unused_decoy.x5_unused_decoy_tbl (id int)", &[])
+                    .await
+                    .unwrap();
+                client
+                    .execute(
+                        "CREATE INDEX x5_unused_decoy_idx ON x5_unused_decoy.x5_unused_decoy_tbl (id)",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+            });
+        }
+
+        // Pre-condition (discrimination): the decoy IS a legitimate unused
+        // candidate in the catalog — valid, non-PK/non-unique, never scanned.
+        let (scans, tup_read) = rt.block_on(async {
+            let client = pool.get().await.unwrap();
+            let row = client
+                .query_one(
+                    "SELECT s.idx_scan, s.idx_tup_read \
+                     FROM pg_stat_user_indexes s \
+                     WHERE s.schemaname = $1 AND s.indexrelname = $2",
+                    &[&SCHEMA, &IDX],
+                )
+                .await
+                .expect("decoy index must be visible in pg_stat_user_indexes");
+            (row.get::<_, i64>(0), row.get::<_, i64>(1))
+        });
+        assert!(
+            scans == 0 && tup_read == 0,
+            "setup failed: the decoy index is not unused (idx_scan={scans}, idx_tup_read={tup_read})"
+        );
+
+        // ── Act ────────────────────────────────────────────────────────────
+        let unscoped = rt
+            .block_on(get_unused_indexes(&pool, &[], 1000))
+            .expect("get_unused_indexes (no scope) must succeed");
+        let scoped = rt
+            .block_on(get_unused_indexes(&pool, &["public".to_string()], 1000))
+            .expect("get_unused_indexes (scope) must succeed");
+
+        // Discrimination: WITHOUT a scope the decoy IS a candidate…
+        assert!(
+            unscoped
+                .iter()
+                .any(|i| i.schemaname == SCHEMA && i.indexname == IDX),
+            "without a scope the decoy index must be an unused candidate"
+        );
+        // …but WITH a scope excluding it, it must NOT be.
+        assert!(
+            !scoped.iter().any(|i| i.schemaname == SCHEMA),
+            "an index outside the configured scope must never be a DROP \
+             candidate; got {:?} in the scoped result",
+            scoped
+                .iter()
+                .map(|i| (&i.schemaname, &i.indexname))
+                .collect::<Vec<_>>()
+        );
+
+        // ── Teardown ───────────────────────────────────────────────────────
+        let client = rt.block_on(pool.get()).unwrap();
+        rt.block_on(async {
+            client
+                .execute("DROP SCHEMA IF EXISTS x5_unused_decoy CASCADE", &[])
+                .await
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn test_fragmented_indexes_respect_schema_scope_live() {
+        // CWE-863 (CodeQL #5), fragmentation branch: `get_fragmented_indexes`
+        // ignored `analysis.schemas` too — bloated indexes in an excluded
+        // schema were still REINDEX candidates.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pool = rt.block_on(async {
+            let mut c = deadpool_postgres::Config::new();
+            c.host = Some("/var/run/postgresql".to_string());
+            c.port = Some(5432);
+            c.user = Some("postgres".to_string());
+            c.dbname = Some(test_db());
+            c.create_pool(
+                Some(deadpool_postgres::Runtime::Tokio1),
+                tokio_postgres::NoTls,
+            )
+            .ok()
+        });
+        let Some(pool) = pool else {
+            eprintln!(
+                "SKIP test_fragmented_indexes_respect_schema_scope_live: no local PostgreSQL"
+            );
+            return;
+        };
+        if rt.block_on(pool.get()).is_err() {
+            eprintln!(
+                "SKIP test_fragmented_indexes_respect_schema_scope_live: PostgreSQL not reachable"
+            );
+            return;
+        };
+
+        const SCHEMA: &str = "x5_frag_decoy";
+        const IDX: &str = "x5_frag_decoy_idx";
+
+        // ── Setup: a churned btree index in a schema OUTSIDE the scope.
+        // (The score is irrelevant to this assertion: the function returns
+        // every btree candidate up to LIMIT and the ANALYZER thresholds —
+        // the scope must be enforced at the query level.) ──
+        {
+            let client = rt.block_on(pool.get()).unwrap();
+            rt.block_on(async {
+                client
+                    .execute("DROP SCHEMA IF EXISTS x5_frag_decoy CASCADE", &[])
+                    .await
+                    .unwrap();
+                client
+                    .execute("CREATE SCHEMA x5_frag_decoy", &[])
+                    .await
+                    .unwrap();
+                client
+                    .execute("CREATE TABLE x5_frag_decoy.x5_frag_decoy_tbl (id int)", &[])
+                    .await
+                    .unwrap();
+                client
+                    .execute(
+                        "INSERT INTO x5_frag_decoy.x5_frag_decoy_tbl SELECT g FROM generate_series(1, 5000) g",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                client
+                    .execute(
+                        "CREATE INDEX x5_frag_decoy_idx ON x5_frag_decoy.x5_frag_decoy_tbl (id)",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                client
+                    .execute("DELETE FROM x5_frag_decoy.x5_frag_decoy_tbl WHERE id <= 4000", &[])
+                    .await
+                    .unwrap();
+            });
+        }
+
+        // Pre-condition (discrimination): the decoy is a btree index with
+        // non-zero size in the catalog.
+        let relpages: i64 = rt.block_on(async {
+            let client = pool.get().await.unwrap();
+            client
+                .query_one(
+                    "SELECT pg_relation_size(s.indexrelid) / 8192 \
+                     FROM pg_stat_user_indexes s \
+                     WHERE s.schemaname = $1 AND s.indexrelname = $2",
+                    &[&SCHEMA, &IDX],
+                )
+                .await
+                .expect("decoy index must be visible in pg_stat_user_indexes")
+                .get(0)
+        });
+        assert!(
+            relpages > 0,
+            "setup failed: the decoy index has no pages (relpages={relpages})"
+        );
+
+        // ── Act ────────────────────────────────────────────────────────────
+        let unscoped = rt
+            .block_on(get_fragmented_indexes(&pool, &[], 1000, false))
+            .expect("get_fragmented_indexes (no scope) must succeed");
+        let scoped = rt
+            .block_on(get_fragmented_indexes(
+                &pool,
+                &["public".to_string()],
+                1000,
+                false,
+            ))
+            .expect("get_fragmented_indexes (scope) must succeed");
+
+        // Discrimination: WITHOUT a scope the decoy IS in the candidate pool…
+        assert!(
+            unscoped
+                .iter()
+                .any(|i| i.schemaname == SCHEMA && i.indexname == IDX),
+            "without a scope the decoy index must be a fragmentation candidate"
+        );
+        // …but WITH a scope excluding it, it must NOT be.
+        assert!(
+            !scoped.iter().any(|i| i.schemaname == SCHEMA),
+            "an index outside the configured scope must never be a REINDEX \
+             candidate; got {:?} in the scoped result",
+            scoped
+                .iter()
+                .map(|i| (&i.schemaname, &i.indexname))
+                .collect::<Vec<_>>()
+        );
+
+        // ── Teardown ───────────────────────────────────────────────────────
+        let client = rt.block_on(pool.get()).unwrap();
+        rt.block_on(async {
+            client
+                .execute("DROP SCHEMA IF EXISTS x5_frag_decoy CASCADE", &[])
                 .await
                 .unwrap();
         });

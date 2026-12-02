@@ -130,7 +130,8 @@ impl Analyzer {
             return Ok(Vec::new());
         }
 
-        let unused = queries::get_unused_indexes(&self.pool, self.cap() as i64).await?;
+        let schemas = &self.config.analysis.schemas;
+        let unused = queries::get_unused_indexes(&self.pool, schemas, self.cap() as i64).await?;
         let mut proposals = Vec::new();
 
         for idx in unused {
@@ -174,8 +175,10 @@ impl Analyzer {
     async fn analyze_fragmentation(
         &self,
     ) -> Result<Vec<Proposal>, Box<dyn std::error::Error + Sync + Send>> {
+        let schemas = &self.config.analysis.schemas;
         let fragmented = queries::get_fragmented_indexes(
             &self.pool,
+            schemas,
             self.cap() as i64,
             self.config.thresholds.use_index_bloat,
         )
