@@ -215,7 +215,7 @@ FROM generate_series(1, 5000) g;
 INSERT INTO orders (customer_id, order_date, status, total_amount, shipping_method)
 SELECT
     1 + (g % 10000),
-    NOW() - (random() * 365 || ' days')::interval,
+    NOW() - (random() * interval '365 days'),
     (ARRAY['pending','confirmed','shipped','delivered','cancelled','returned'])[1 + (g % 6)],
     ROUND((random() * 9900 + 10)::numeric, 2),
     (ARRAY['standard','express','overnight','pickup'])[1 + (g % 4)]
@@ -238,7 +238,7 @@ INSERT INTO users (username, role, last_login, is_active)
 SELECT
     'user' || g,
     (ARRAY['customer','admin','moderator','support'])[1 + (g % 4)],
-    NOW() - (random() * 90 || ' days')::interval,
+    NOW() - (random() * interval '90 days'),
     random() > 0.15
 FROM generate_series(1, 2000) g;
 
