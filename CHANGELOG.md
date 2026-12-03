@@ -32,6 +32,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Demo install: rare interval parse error** (`sql/demo_schema.sql`):
+  the `orders.order_date` and `users.last_login` generators built their
+  random interval by float-to-text concatenation
+  (`(random() * 365 || ' days')::interval`). Whenever `random()` fell
+  below ~2.7e-7, PostgreSQL rendered the value in scientific notation
+  (`9.1e-05 days`), which is not a valid interval literal — the whole
+  schema install aborted on that one row (~5% chance per install at
+  200k rows), and the workload then cascaded into an FK failure. The
+  interval is now built arithmetically (`random() * interval '365 days'`),
+  which cannot format a number at all. The two remaining `|| ' days'`
+  concatenations (workload) are integer-valued and were left as-is.
 - **CI least privilege** (CodeQL `actions/missing-workflow-permissions`,
   4 alerts): `ci.yml` now sets an explicit `permissions: contents: read`
   block — the `GITHUB_TOKEN` no longer inherits the repository's default
