@@ -219,6 +219,7 @@ return applied
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `observation_window_ok()` | `(pool, min_minutes) → bool` | **NEW** — `now() - pg_postmaster_start_time() >= make_interval(mins => $1)`; gate for the unused analysis |
+| `ensure_observation_table()` | `(pool) → ()` | **NEW** (CWE-829) — trust-checked (de)conditional DDL for `pgindexai.known_indexes`: schema absent → create both (needs `CREATE ON DATABASE`); untrusted schema/table owner (a non-super, non-daemon role) → **fail CLOSED** (Err, whole cycle aborted, no DDL); trusted (daemon or superuser) → create only what is missing, or **no DDL at all** when both exist (the hardened installer path — the daemon holds DML only) |
 | `get_unused_indexes()` | `(pool, max_rows) → Vec<UnusedIndexInfo>` | `pg_stat_user_indexes` + `pg_index` (`idx_scan = 0 AND idx_tup_read = 0 AND indisvalid AND NOT indisprimary AND NOT indisunique`) + **`LIMIT $2`** (SQL-side budget) |
 | `get_existing_indexes()` | `(pool, schemas) → HashMap<(schema, table), Vec<(name, def)>>` | `pg_indexes` excluding system schemas, **multi-schema filtering on the Rust side** |
 | `get_fragmented_indexes()` | `(pool, max_rows, use_index_bloat) → Vec<FragmentationInfo>` | **B-tree only** (`pg_am`); score = **max**(legacy: dead 50% + mod 30% + bonus 20%, physical: `pgstattuple` leaf fill on indexes > 100 pages); **`LIMIT`** |
@@ -267,7 +268,19 @@ return applied
 `bloat_score_linear_interpolation`, `bloat_score_nan_and_out_of_range_are_safe`.
 
 *Live* (connection tests, **clean skip** without local PostgreSQL — CI-safe):
-`cardinality_live`, `sargable_system_query_filter_live`.
+`cardinality_live`, `sargable_system_query_filter_live`,
+`sargable_insufficient_privilege_exclusion_live`,
+`sargable_dbid_filter_excludes_other_databases_live`,
+`unused_indexes_respect_schema_scope_live`,
+`fragmented_indexes_respect_schema_scope_live`,
+`newly_seen_index_not_immediately_eligible_live`,
+`index_eligible_after_window_elapsed_live`,
+`clock_resets_when_index_reappears_live`,
+`stale_gap_resets_clock_live`,
+`cwe18_attacker_owned_schema_is_rejected_live` (attacker-owned schema with a
+planted `SECURITY INVOKER` trigger — refused, trigger proven never fired),
+`cwe18_superuser_owned_schema_is_accepted_live`,
+`cwe18_daemon_owned_schema_is_accepted_live`.
 
 ---
 

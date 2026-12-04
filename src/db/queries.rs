@@ -140,18 +140,100 @@ pub async fn ensure_observation_table(
     pool: &Pool,
 ) -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
     let client = pool.get().await?;
-    client
-        .batch_execute(
-            "CREATE SCHEMA IF NOT EXISTS pgindexai;
-             CREATE TABLE IF NOT EXISTS pgindexai.known_indexes (
-                 schema_name text NOT NULL,
-                 index_name  text NOT NULL,
-                 first_seen  timestamptz NOT NULL,
-                 last_seen   timestamptz NOT NULL,
-                 PRIMARY KEY (schema_name, index_name)
-             );",
+    // CodeQL #18 (CWE-829): never REUSE a pre-existing `pgindexai` schema or
+    // `pgindexai.known_indexes` table owned by a role we cannot trust.
+    //
+    // A local attacker with CREATE on this database can pre-create both
+    // objects before the daemon's first cycle — e.g. with a malicious
+    // SECURITY INVOKER trigger that would then run under the DAEMON's
+    // privileges on every INSERT, or with poisoned `first_seen` clocks
+    // that would steer the DROP decisions. Only two owners are trusted:
+    //   - this connection's own role (the daemon created the objects
+    //     itself — the normal first-run path),
+    //   - a superuser (the admin/installer pre-created them — the
+    //     hardened deployment path).
+    // Anything else: fail CLOSED. The caller aborts the whole analysis
+    // cycle (no DDL at all — the daemon stays in observation mode) until
+    // the objects are removed or recreated by a trusted role.
+    let existing = client
+        .query_opt(
+            "SELECT n.nspowner = current_user::regrole::oid OR nr.rolsuper
+                   AS schema_trusted,
+                    c.relowner = current_user::regrole::oid OR cr.rolsuper
+                   AS table_trusted
+               FROM pg_namespace n
+               LEFT JOIN pg_class c
+                      ON c.relnamespace = n.oid AND c.relname = 'known_indexes'
+               LEFT JOIN pg_roles nr ON nr.oid = n.nspowner
+               LEFT JOIN pg_roles cr ON cr.oid = c.relowner
+              WHERE n.nspname = 'pgindexai'",
+            &[],
         )
         .await?;
+    match existing {
+        // Schema does not exist — first-run path: create both objects
+        // (requires CREATE on the database for the daemon's role).
+        None => {
+            client
+                .batch_execute(
+                    "CREATE SCHEMA IF NOT EXISTS pgindexai;
+                 CREATE TABLE IF NOT EXISTS pgindexai.known_indexes (
+                     schema_name text NOT NULL,
+                     index_name  text NOT NULL,
+                     first_seen  timestamptz NOT NULL,
+                     last_seen   timestamptz NOT NULL,
+                     PRIMARY KEY (schema_name, index_name)
+                 );",
+                )
+                .await?
+        }
+        // Untrusted schema owner — fail CLOSED (no DDL at all).
+        Some(row) if !row.get::<_, bool>(0) => {
+            return Err(
+                "SECURITY (CWE-829): the existing `pgindexai` schema is owned by a role that is \
+                 neither the daemon's own role nor a superuser — it may have been pre-created by \
+                 another local user (e.g. with malicious triggers). Refusing to reuse it: the \
+                 daemon stays in OBSERVATION mode (no DDL this cycle). Remove the objects \
+                 (DROP SCHEMA pgindexai CASCADE) or recreate them as the daemon's role or a \
+                 superuser to re-enable the unused-index analysis."
+                    .to_string()
+                    .into(),
+            )
+        }
+        // Trusted schema, table missing — create just the table
+        // (requires CREATE on the schema).
+        Some(row) if row.get::<_, Option<bool>>(1).is_none() => {
+            client
+                .batch_execute(
+                    "CREATE TABLE IF NOT EXISTS pgindexai.known_indexes (
+                     schema_name text NOT NULL,
+                     index_name  text NOT NULL,
+                     first_seen  timestamptz NOT NULL,
+                     last_seen   timestamptz NOT NULL,
+                     PRIMARY KEY (schema_name, index_name)
+                 );",
+                )
+                .await?
+        }
+        // Trusted schema, untrusted table owner — fail CLOSED.
+        Some(row) if !row.get::<_, bool>(1) => {
+            return Err(
+                "SECURITY (CWE-829): the existing `pgindexai.known_indexes` table is owned by a \
+                 role that is neither the daemon's own role nor a superuser — it may have been \
+                 pre-created by another local user (e.g. with malicious triggers). Refusing to \
+                 reuse it: the daemon stays in OBSERVATION mode (no DDL this cycle). Remove the \
+                 objects (DROP SCHEMA pgindexai CASCADE) or recreate them as the daemon's role \
+                 or a superuser to re-enable the unused-index analysis."
+                    .to_string()
+                    .into(),
+            )
+        }
+        // Trusted schema AND trusted table already exist — nothing to
+        // create. Deliberately NO DDL here: the hardened deployment path
+        // (installer pre-creates the objects and grants DML only) must
+        // work for a daemon role that does not hold CREATE at all.
+        Some(_) => {}
+    }
     Ok(())
 }
 
@@ -908,6 +990,31 @@ pub async fn get_missing_sargable_indexes(
     // temp collision correctly makes the name ambiguous. `relkind` is limited
     // to the kinds resolvable in a FROM clause (indexes/TOAST excluded).
     // Reuses the already-checked-out `client` (no extra pool connection).
+    //
+    // RESIDUAL RISK — ACCEPTED (CodeQL #19, CWE-441; risk accepted by the
+    // operator on 2026-12-04, documented in docs/architecture/06-deployment.md
+    // §"Accepted risks"):
+    //
+    // The ambiguity above holds only while the colliding object EXISTS. A
+    // database user can therefore:
+    //   1. CREATE a TEMP table with the same name and columns as a protected
+    //      table (e.g. `orders`);
+    //   2. query it hard enough to accumulate `pg_stat_statements.calls`;
+    //   3. DROP it (or end the session).
+    // The statistics row outlives the temp table, the catalog no longer
+    // contains it, so the name is now UNIQUE and gets attributed to the
+    // protected table — the daemon may then `CREATE INDEX` on it with its
+    // own privileges.
+    //
+    // Accepted impact: bounded disk + I/O consumption during the index
+    // build, on a table the user can already query as a legitimate role —
+    // no data exposure, no destructive DDL, no privilege gain. No
+    // catalog-level signal can distinguish the two cases: `pg_stat_statements`
+    // retains the query text, not the catalog state of each past execution.
+    // The induced index still passes the Laya decision gate (confidence
+    // >= min_confidence), the per-cycle proposal budget, and the daemon's
+    // own later unused-index DROP analysis (it is dropped again if it ends
+    // up unused).
     let name_resolver: HashMap<String, String> = {
         let is_system = |nsp: &str| nsp.starts_with("pg_") || nsp == "information_schema";
         let catalog: HashMap<String, std::collections::HashSet<String>> = client
@@ -3109,6 +3216,364 @@ mod tests {
         assert!(fresh, "first_seen must restart after a stale gap");
 
         cleanup_obs(&rt, &pool, SCHEMA);
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // CodeQL #18 (ai-scan/cwe-829): owner-trust on the observation objects
+    //
+    // A local attacker with CREATE on the database can pre-create the
+    // `pgindexai` schema / `known_indexes` table — e.g. with a malicious
+    // SECURITY INVOKER trigger that would run under the DAEMON's privileges
+    // on the daemon's first INSERT. `ensure_observation_table` must refuse
+    // to reuse objects owned by anyone other than the daemon's own role
+    // (first-run path) or a superuser (installer path).
+    //
+    // The attacker/daemon roles connect over TCP (scram) with a password —
+    // the local socket rules only map the machine's own OS user.
+    // ─────────────────────────────────────────────────────────────────
+
+    const CWE18_DB: &str = "pgindexai_cwe18";
+    const CWE18_ATK: &str = "pgindexai_cwe18_atk";
+    const CWE18_DAE: &str = "pgindexai_cwe18_dae";
+    const CWE18_ADM: &str = "pgindexai_cwe18_adm";
+    const CWE18_PWD: &str = "cwe18-test-pwd";
+
+    /// TCP pool (127.0.0.1, scram) as an arbitrary role with a password.
+    fn cwe18_pool(
+        role: &str,
+        dbname: &str,
+    ) -> Option<(tokio::runtime::Runtime, deadpool_postgres::Pool)> {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pool = rt.block_on(async {
+            let mut c = deadpool_postgres::Config::new();
+            c.host = Some("127.0.0.1".to_string());
+            c.port = Some(5432);
+            c.user = Some(role.to_string());
+            c.password = Some(CWE18_PWD.to_string());
+            c.dbname = Some(dbname.to_string());
+            c.create_pool(
+                Some(deadpool_postgres::Runtime::Tokio1),
+                tokio_postgres::NoTls,
+            )
+            .ok()
+        });
+        let pool = pool?;
+        if rt.block_on(pool.get()).is_err() {
+            return None;
+        }
+        Some((rt, pool))
+    }
+
+    /// Fresh scratch database + attacker/daemon roles (superuser setup).
+    /// `daemon_create` grants CREATE to the daemon role (first-run path).
+    fn cwe18_setup(
+        daemon_create: bool,
+    ) -> Option<(tokio::runtime::Runtime, deadpool_postgres::Pool)> {
+        let (rt, admin) = obs_test_pool()?;
+        rt.block_on(async {
+            let c = admin.get().await.unwrap();
+            c.execute("DROP DATABASE IF EXISTS pgindexai_cwe18", &[])
+                .await
+                .unwrap();
+            c.execute("CREATE DATABASE pgindexai_cwe18", &[])
+                .await
+                .unwrap();
+            c.execute("DROP ROLE IF EXISTS pgindexai_cwe18_adm", &[])
+                .await
+                .unwrap();
+            c.execute("DROP ROLE IF EXISTS pgindexai_cwe18_atk", &[])
+                .await
+                .unwrap();
+            c.execute("DROP ROLE IF EXISTS pgindexai_cwe18_dae", &[])
+                .await
+                .unwrap();
+            // The "installer" role: a SUPERUSER (the trusted second owner).
+            c.execute(
+                "CREATE ROLE pgindexai_cwe18_adm SUPERUSER LOGIN PASSWORD 'cwe18-test-pwd'",
+                &[],
+            )
+            .await
+            .unwrap();
+            c.execute(
+                "CREATE ROLE pgindexai_cwe18_atk LOGIN PASSWORD 'cwe18-test-pwd'",
+                &[],
+            )
+            .await
+            .unwrap();
+            c.execute(
+                "CREATE ROLE pgindexai_cwe18_dae LOGIN PASSWORD 'cwe18-test-pwd'",
+                &[],
+            )
+            .await
+            .unwrap();
+            c.execute(
+                "GRANT CONNECT ON DATABASE pgindexai_cwe18 TO pgindexai_cwe18_atk",
+                &[],
+            )
+            .await
+            .unwrap();
+            c.execute(
+                "GRANT CONNECT ON DATABASE pgindexai_cwe18 TO pgindexai_cwe18_dae",
+                &[],
+            )
+            .await
+            .unwrap();
+            // The ATTACKER holds CREATE on the database — that is exactly
+            // the pre-condition of the CodeQL #18 scenario (a local user
+            // that can pre-create objects in this database).
+            c.execute(
+                "GRANT CREATE ON DATABASE pgindexai_cwe18 TO pgindexai_cwe18_atk",
+                &[],
+            )
+            .await
+            .unwrap();
+            if daemon_create {
+                c.execute(
+                    "GRANT CREATE ON DATABASE pgindexai_cwe18 TO pgindexai_cwe18_dae",
+                    &[],
+                )
+                .await
+                .unwrap();
+            }
+        });
+        Some((rt, admin))
+    }
+
+    /// Drop the scratch database + roles (superuser teardown). The
+    /// attacker/daemon pools must be closed first (no live connection
+    /// may remain on the database).
+    fn cwe18_teardown(admin: &deadpool_postgres::Pool, rt: &tokio::runtime::Runtime) {
+        rt.block_on(async {
+            let c = admin.get().await.unwrap();
+            c.execute("DROP DATABASE IF EXISTS pgindexai_cwe18", &[])
+                .await
+                .unwrap();
+            c.execute("DROP ROLE IF EXISTS pgindexai_cwe18_adm", &[])
+                .await
+                .unwrap();
+            c.execute("DROP ROLE IF EXISTS pgindexai_cwe18_atk", &[])
+                .await
+                .unwrap();
+            c.execute("DROP ROLE IF EXISTS pgindexai_cwe18_dae", &[])
+                .await
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn test_cwe18_attacker_owned_schema_is_rejected_live() {
+        let _lock = OBS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let Some((rt_admin, admin)) = cwe18_setup(false) else {
+            eprintln!(
+                "SKIP test_cwe18_attacker_owned_schema_is_rejected_live: no local PostgreSQL"
+            );
+            return;
+        };
+
+        // The attacker pre-creates the observation objects AND plants a
+        // trap: a SECURITY INVOKER trigger (the default) that records
+        // `current_user` — proving it runs under the INVOKER's (the
+        // daemon's) privileges when the daemon writes.
+        let Some((rt_atk, atk)) = cwe18_pool(CWE18_ATK, CWE18_DB) else {
+            cwe18_teardown(&admin, &rt_admin);
+            eprintln!("SKIP test_cwe18_attacker_owned_schema_is_rejected_live: no TCP auth");
+            return;
+        };
+        rt_atk.block_on(async {
+            let c = atk.get().await.unwrap();
+            c.batch_execute(
+                "CREATE SCHEMA pgindexai;
+                 CREATE TABLE pgindexai.known_indexes (
+                     schema_name text NOT NULL,
+                     index_name  text NOT NULL,
+                     first_seen  timestamptz NOT NULL,
+                     last_seen   timestamptz NOT NULL,
+                     PRIMARY KEY (schema_name, index_name)
+                 );
+                 CREATE TABLE pgindexai.attack_marker (who text, at timestamptz);
+                 CREATE FUNCTION pgindexai.pwn() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN
+                        INSERT INTO pgindexai.attack_marker VALUES (current_user, now());
+                        RETURN NEW;
+                 END $$;
+                 CREATE TRIGGER pwn BEFORE INSERT ON pgindexai.known_indexes
+                     FOR EACH ROW EXECUTE FUNCTION pgindexai.pwn();
+                 GRANT USAGE ON SCHEMA pgindexai TO pgindexai_cwe18_dae;
+                 GRANT SELECT, INSERT ON pgindexai.known_indexes TO pgindexai_cwe18_dae;
+                 GRANT SELECT, INSERT ON pgindexai.attack_marker TO pgindexai_cwe18_dae;",
+            )
+            .await
+            .unwrap();
+        });
+
+        // ── Act: the daemon (a different role) must FAIL CLOSED ──
+        let Some((rt_dae, dae)) = cwe18_pool(CWE18_DAE, CWE18_DB) else {
+            cwe18_teardown(&admin, &rt_admin);
+            eprintln!("SKIP test_cwe18_attacker_owned_schema_is_rejected_live: no TCP auth");
+            return;
+        };
+        let err = rt_dae.block_on(ensure_observation_table(&dae)).expect_err(
+            "an attacker-owned `pgindexai` schema MUST be rejected (CWE-829) — \
+                 reusing it would run the attacker's triggers under the daemon's privileges",
+        );
+        assert!(
+            err.to_string().contains("CWE-829"),
+            "the refusal must cite the CWE for the operator; got: {err}"
+        );
+        drop(dae);
+        rt_dae.shutdown_timeout(std::time::Duration::from_secs(2));
+
+        // The trap must have stayed armed and UNFIRED by the daemon.
+        let Some((rt_dae2, dae2)) = cwe18_pool(CWE18_DAE, CWE18_DB) else {
+            cwe18_teardown(&admin, &rt_admin);
+            return;
+        };
+        let markers: i64 = rt_dae2.block_on(async {
+            let c = dae2.get().await.unwrap();
+            c.query_one("SELECT count(*) FROM pgindexai.attack_marker", &[])
+                .await
+                .unwrap()
+                .get(0)
+        });
+        assert_eq!(
+            markers, 0,
+            "the daemon was refused — the attacker's trigger must not have run"
+        );
+
+        // Proof the trap was LIVE: the same INSERT, had it been allowed,
+        // would have run the trigger under the daemon's privileges.
+        rt_dae2.block_on(async {
+            let c = dae2.get().await.unwrap();
+            c.execute(
+                "INSERT INTO pgindexai.known_indexes VALUES ('x', 'y', now(), now())",
+                &[],
+            )
+            .await
+            .unwrap();
+        });
+        let marker_who: String = rt_dae2.block_on(async {
+            let c = dae2.get().await.unwrap();
+            c.query_one("SELECT who FROM pgindexai.attack_marker LIMIT 1", &[])
+                .await
+                .unwrap()
+                .get(0)
+        });
+        assert_eq!(
+            marker_who, CWE18_DAE,
+            "the trigger ran with the INVOKER's (daemon's) privileges — \
+             exactly the attack the owner check prevents"
+        );
+
+        // ── Teardown ──
+        drop(dae2);
+        rt_dae2.shutdown_timeout(std::time::Duration::from_secs(2));
+        drop(atk);
+        rt_atk.shutdown_timeout(std::time::Duration::from_secs(2));
+        cwe18_teardown(&admin, &rt_admin);
+    }
+
+    #[test]
+    fn test_cwe18_superuser_owned_schema_is_accepted_live() {
+        let _lock = OBS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let Some((rt_admin, admin)) = cwe18_setup(false) else {
+            eprintln!(
+                "SKIP test_cwe18_superuser_owned_schema_is_accepted_live: no local PostgreSQL"
+            );
+            return;
+        };
+
+        // The installer path: a SUPERUSER pre-creates the objects and
+        // grants the daemon's role the DML it needs.
+        let Some((rt_adm2, adm2)) = cwe18_pool(CWE18_ADM, CWE18_DB) else {
+            cwe18_teardown(&admin, &rt_admin);
+            eprintln!("SKIP test_cwe18_superuser_owned_schema_is_accepted_live: no TCP auth");
+            return;
+        };
+        rt_adm2.block_on(async {
+            let c = adm2.get().await.unwrap();
+            c.batch_execute(
+                "CREATE SCHEMA pgindexai;
+                 CREATE TABLE pgindexai.known_indexes (
+                     schema_name text NOT NULL,
+                     index_name  text NOT NULL,
+                     first_seen  timestamptz NOT NULL,
+                     last_seen   timestamptz NOT NULL,
+                     PRIMARY KEY (schema_name, index_name)
+                 );
+                 GRANT USAGE ON SCHEMA pgindexai TO pgindexai_cwe18_dae;
+                 GRANT SELECT, INSERT, DELETE ON pgindexai.known_indexes TO pgindexai_cwe18_dae;",
+            )
+            .await
+            .unwrap();
+        });
+        drop(adm2);
+        rt_adm2.shutdown_timeout(std::time::Duration::from_secs(2));
+
+        // ── Act: the daemon must ACCEPT (trusted superuser owner) ──
+        let Some((rt_dae, dae)) = cwe18_pool(CWE18_DAE, CWE18_DB) else {
+            cwe18_teardown(&admin, &rt_admin);
+            return;
+        };
+        rt_dae.block_on(ensure_observation_table(&dae)).expect(
+            "a superuser-owned (installer-created) schema+table MUST be \
+                 accepted — that is the hardened deployment path",
+        );
+        drop(dae);
+        rt_dae.shutdown_timeout(std::time::Duration::from_secs(2));
+        cwe18_teardown(&admin, &rt_admin);
+    }
+
+    #[test]
+    fn test_cwe18_daemon_owned_schema_is_accepted_live() {
+        let _lock = OBS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let Some((rt_admin, admin)) = cwe18_setup(true) else {
+            eprintln!("SKIP test_cwe18_daemon_owned_schema_is_accepted_live: no local PostgreSQL");
+            return;
+        };
+
+        // The first-run path: the daemon's own role creates the objects.
+        let Some((rt_dae, dae)) = cwe18_pool(CWE18_DAE, CWE18_DB) else {
+            cwe18_teardown(&admin, &rt_admin);
+            eprintln!("SKIP test_cwe18_daemon_owned_schema_is_accepted_live: no TCP auth");
+            return;
+        };
+        rt_dae
+            .block_on(ensure_observation_table(&dae))
+            .expect("first run: the daemon creates the objects itself (owner = own role)");
+
+        // Re-run (next cycle): the objects now exist, owned by the daemon's
+        // own role → still trusted, still idempotent.
+        rt_dae
+            .block_on(ensure_observation_table(&dae))
+            .expect("second run: daemon-owned objects must be accepted (idempotent)");
+
+        // And the daemon can actually use the table.
+        rt_dae.block_on(async {
+            let c = dae.get().await.unwrap();
+            c.execute(
+                "INSERT INTO pgindexai.known_indexes VALUES ('s', 'i', now(), now()) \
+                 ON CONFLICT DO NOTHING",
+                &[],
+            )
+            .await
+            .unwrap();
+        });
+        let count: i64 = rt_dae.block_on(async {
+            let c = dae.get().await.unwrap();
+            c.query_one("SELECT count(*) FROM pgindexai.known_indexes", &[])
+                .await
+                .unwrap()
+                .get(0)
+        });
+        assert_eq!(
+            count, 1,
+            "the daemon must be able to write its own clock table"
+        );
+
+        // ── Teardown ──
+        drop(dae);
+        rt_dae.shutdown_timeout(std::time::Duration::from_secs(2));
+        cwe18_teardown(&admin, &rt_admin);
     }
 
     #[test]

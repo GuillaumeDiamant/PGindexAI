@@ -1029,6 +1029,30 @@ setup_role() {
     # the least privilege that gives full query-text visibility.
     run pg_psql -d "$TARGET_DB" -qc "GRANT pg_read_all_stats TO pgindexai"
 
+    # Observation clock for the unused-index analysis (CWE-829, CodeQL #18):
+    # the daemon keeps its per-index first/last-seen clocks in
+    # pgindexai.known_indexes. The daemon role holds CREATE on SCHEMA public
+    # only (least privilege) — NOT CREATE on the database — so it cannot
+    # create the pgindexai schema itself. The superuser therefore
+    # pre-creates the objects and grants DML only; the daemon's
+    # ensure_observation_table() then sees the trusted (superuser-owned)
+    # schema + table and executes NO DDL — it only SELECT/INSERT/DELETEs.
+    # If the objects are ever owned by any other (non-super) role, the
+    # daemon fails CLOSED (observation mode, no DDL) — see
+    # docs/architecture/06-deployment.md §7. Idempotent on re-runs.
+    psql_stdin "
+CREATE SCHEMA IF NOT EXISTS pgindexai;
+CREATE TABLE IF NOT EXISTS pgindexai.known_indexes (
+    schema_name text NOT NULL,
+    index_name  text NOT NULL,
+    first_seen  timestamptz NOT NULL,
+    last_seen   timestamptz NOT NULL,
+    PRIMARY KEY (schema_name, index_name)
+);
+GRANT USAGE ON SCHEMA pgindexai TO pgindexai;
+GRANT SELECT, INSERT, DELETE ON pgindexai.known_indexes TO pgindexai;
+" -d "$TARGET_DB"
+
     # Ownership transfer (tables + indexes) to pgindexai — DEMO MODE ONLY:
     # the demo schema is created BY postgres and must be re-attributed so the
     # daemon can execute DDL on it (otherwise: permission denied on CREATE/DROP
@@ -1393,6 +1417,26 @@ setup_tls_proxy() {
         info "SPKI pin: ${LAYA_SPKI_PIN}"
     fi
 
+    # ── CWE-287 (CodeQL #15): expected UID of the backend listener ─────
+    # The proxy verifies at startup that the process holding the Laya port
+    # runs as this UID (default: its own UID). Laya normally runs as the
+    # target user — same as the proxy — but if the operator declares a
+    # different user in laya.service, honor that declaration.
+    local laya_backend_user="${TARGET_USER}"
+    if ! $DRY_RUN && command -v systemctl >/dev/null 2>&1; then
+        local declared
+        declared="$(systemctl show -p User --value "${LAYA_SERVICE_NAME}" 2>/dev/null || true)"
+        if [[ -n "${declared}" ]]; then
+            laya_backend_user="${declared}"
+        fi
+    fi
+    local laya_backend_uid
+    laya_backend_uid="$(id -u "${laya_backend_user}" 2>/dev/null || true)"
+    local expected_uid_arg=""
+    if [[ -n "${laya_backend_uid}" ]]; then
+        expected_uid_arg="--expected-backend-uid ${laya_backend_uid}"
+    fi
+
     # ── systemd unit ──────────────────────────────────────────────────
     local service_file="/etc/systemd/system/${LAYA_PROXY_SERVICE_NAME}.service"
     local tmp
@@ -1401,7 +1445,7 @@ setup_tls_proxy() {
 [Unit]
 Description=PGindexAI — Laya TLS proxy (127.0.0.1:${LAYA_PROXY_PORT} → 127.0.0.1:${LAYA_PORT})
 After=network.target laya.service
-Wants=laya.service
+Requires=laya.service
 
 [Service]
 User=${TARGET_USER}
@@ -1409,9 +1453,11 @@ ExecStart=${LAYA_PROXY_BIN} \\
     --listen 127.0.0.1:${LAYA_PROXY_PORT} \\
     --backend 127.0.0.1:${LAYA_PORT} \\
     --cert ${LAYA_TLS_DIR}/cert.pem \\
-    --key ${LAYA_TLS_DIR}/key.pem
+    --key ${LAYA_TLS_DIR}/key.pem \\
+    ${expected_uid_arg}
 # Fail-closed: at startup the proxy REJECTS a backend that accepts an
-# invalid bearer (fake responder, exit 2) and one that is unreachable
+# invalid bearer (fake responder, exit 2), one whose LISTEN socket is held
+# by an unexpected UID (exit 5, CWE-287) and one that is unreachable
 # (exit 3) — Restart then keeps retrying until Laya is genuinely up.
 Restart=on-failure
 RestartSec=2
@@ -1433,7 +1479,7 @@ WantedBy=multi-user.target
 SERVICE
 
     if $DRY_RUN; then
-        echo -e "${CYAN}[dry-run]${NC} write $service_file (User=${TARGET_USER}, After=laya.service) + enable + start"
+        echo -e "${CYAN}[dry-run]${NC} write $service_file (User=${TARGET_USER}, Requires=laya.service${expected_uid_arg:+, ${expected_uid_arg}}) + enable + start"
         rm -f "$tmp"
         return 0
     fi
@@ -1452,7 +1498,8 @@ SERVICE
     done
     if ! sudo systemctl is-active --quiet "$LAYA_PROXY_SERVICE_NAME"; then
         error "laya-tls-proxy is not active — check: sudo journalctl -u $LAYA_PROXY_SERVICE_NAME -n 30"
-        error "(exit 2 = fake responder on :${LAYA_PORT}, exit 3 = Laya unreachable, exit 4 = TLS material)"
+        error "(exit 2 = fake responder on :${LAYA_PORT}, exit 3 = Laya unreachable,"
+        error " exit 4 = TLS material, exit 5 = backend port held by an unexpected UID)"
         return 1
     fi
     # TLS channel end-to-end: the proxy must serve the pinned certificate
@@ -1509,7 +1556,14 @@ setup_config() {
             else
                 local cfg_tmp
                 cfg_tmp="$(mktemp)"
-                awk -v pin="${LAYA_SPKI_PIN}" -v key="${LAYA_API_KEY:-}" \
+                # CWE-214 (CodeQL #20): the bearer token must NOT ride in awk's
+                # ARGV — any local user could read it from `ps` / /proc/*/cmdline
+                # while awk runs and reuse it to authenticate to Laya. Pass it
+                # through the environment instead (prefix assignment, the same
+                # pattern as the psql_env helper); awk reads it via ENVIRON.
+                # The SPKI pin is public (a fingerprint of the public key), so
+                # -v is fine for it.
+                LAYA_API_KEY="${LAYA_API_KEY:-}" awk -v pin="${LAYA_SPKI_PIN}" \
                     -v addpin="$needs_pin" -v addkey="$needs_key" \
                     -v fixurl="$needs_url" -v proxyport="${LAYA_PROXY_PORT}" '
                     /^[[:space:]]*laya:[[:space:]]*$/ { in_laya = 1 }
@@ -1520,6 +1574,7 @@ setup_config() {
                         if (addpin == "1" && pin != "")
                             print "  tls_pinned_spki_sha256: \"" pin "\"   # SPKI SHA-256 of the proxy certificate (/etc/laya/tls/cert.pem) — the daemon rejects any other certificate"
                         if (addkey == "1") {
+                            key = ENVIRON["LAYA_API_KEY"]
                             if (key != "")
                                 print "  api_key: \"" key "\"   # must equal LAYA_API_KEY of the Laya service (/etc/laya/laya.env)"
                             else
@@ -1892,10 +1947,18 @@ setup_laya_service() {
 
     if ! $DRY_RUN && [[ -z "$LAYA_API_KEY" ]]; then
         LAYA_API_KEY="$(openssl rand -hex 32)"
-        run sudo mkdir -p /etc/laya
-        run sudo tee "$key_file" >/dev/null <<<"LAYA_API_KEY=${LAYA_API_KEY}"
-        run sudo chown root:"$TARGET_USER" "$key_file"
-        run sudo chmod 640 "$key_file"
+        # CWE-732: the key file must never be observable with loose perms.
+        # 'sudo tee' created it with umask-derived mode (typically 644) and
+        # chown/chmod ran afterwards — a local user had a window to read it.
+        # Now: directory gets its final perms in one step; content is staged
+        # in a 0600 mktemp file; 'install' puts it at the final path with
+        # final ownership/permissions from the first moment it exists.
+        local key_tmp
+        key_tmp="$(mktemp)"
+        printf 'LAYA_API_KEY=%s\n' "$LAYA_API_KEY" >"$key_tmp"
+        run sudo install -d -m 0750 -o root -g "$TARGET_USER" /etc/laya
+        run sudo install -m 0640 -o root -g "$TARGET_USER" "$key_tmp" "$key_file"
+        rm -f "$key_tmp"
         info "Laya channel key generated → $key_file (0640 root:$TARGET_USER)"
     fi
 
