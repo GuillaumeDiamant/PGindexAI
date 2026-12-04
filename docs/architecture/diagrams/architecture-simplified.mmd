@@ -1,53 +1,48 @@
 %% =====================================================================
-%%  PGindexAI — simplified architecture (one-glance view)
+%%  PGindexAI — architecture simplifiée
 %% ---------------------------------------------------------------------
-%%  Intentionally minimal: the four actors (daemon, TLS proxy, Laya,
-%%  PostgreSQL), the protected decision channel and the configuration
-%%  artifacts that feed them — no module-internal detail.
-%%  Numbered edges follow one analysis cycle (request → decision → DDL);
-%%  dotted edges are configuration, not data flow.
-%%  Complete system-level picture: system-overview.mmd.
-%% ---------------------------------------------------------------------
-%%  Sources:
+%%  lecture gauche → droite, étiquettes courtes, une seule règle
+%%  visuelle (arête pleine = flux, pointillés = configuration).
+%%  Cycle numéroté : preuves → proposition → relais → décision → DDL.
+%%  Rendu :
+%%    mmdc -i architecture-simplified.mmd -o architecture.svg
+%%    mmdc -i architecture-simplified.mmd -o architecture.png \
+%%         -b white -s 3
+%%  Sources :
 %%   - docs/architecture/01-system-overview.md — "Global architecture"
 %%   - docs/architecture/04-protocols.md — decision channel protocol
 %%   - docs/architecture/06-deployment.md — deployment, TLS channel
 %%   - src/bin/laya-tls-proxy.rs — probe, pin, blind relay
-%%   - README.md — "Channel security (v0.3.3 bearer token → v0.4.0 TLS + SPKI pinning)"
-%% =====================================================================
-flowchart TB
+%%   - README.md — "Channel security (v0.3.3 bearer token → v0.4.0 TLS
+%%     + SPKI pinning)"
+%% ============================================================
+flowchart LR
 
-    subgraph HOST["Linux host — one machine, 127.0.0.1"]
+    PG[("<b>PostgreSQL 16+</b><br/>preuves : requêtes, index inutiles, fragmentation<br/>rôle dédié, non superutilisateur")]
+
+    subgraph CH["Canal de décision (v0.4.0) — boucle locale 127.0.0.1"]
         direction TB
-
-        PG[("<b>PostgreSQL 16+</b><br/>dedicated non-superuser role pgindexai<br/>pg_stat_statements evidence")]
-
-        subgraph CH["Decision channel (v0.4.0 — protected)"]
-            direction LR
-            D[["<b>pgindexai daemon</b><br/>analyze · propose · apply DDL"]]
-            P[["<b>laya-tls-proxy</b><br/>TLS terminator<br/>127.0.0.1:8443 → :8080"]]
-            L[["<b>Laya</b> (laya.cpp)<br/>127.0.0.1:8080<br/>POST /v1/systemone"]]
-        end
-
-        TLSC[("/etc/laya/tls/<br/>P-256 self-signed keypair<br/>cert.pem (0644) + key.pem (0640)")]
-        YAML[("PGindexAI.yaml (0600)<br/>laya.url: https://…:8443<br/>laya.tls_pinned_spki_sha256<br/>laya.api_key")]
+        D[["<b>pgindexai daemon</b><br/>analyse · propose · applique"]]
+        P[["<b>laya-tls-proxy</b><br/>terminaison TLS — port 8443"]]
+        L[["<b>Laya</b> (laya.cpp)<br/>moteur de décision — port 8080"]]
     end
 
-    %% --- main flow (one analysis cycle) ---
-    D ==>|"1 · HTTPS POST /v1/systemone<br/>TLS 1.2+ — SPKI SHA-256 pinned (fail-closed)<br/>Bearer: LAYA_API_KEY"| P
-    P ==>|"2 · plaintext tunnel (blind bytes)<br/>bearer enforced by Laya"| L
-    L ==>|"3 · typed decision + confidence"| D
-    D ==>|"4 · validated DDL<br/>CREATE · DROP · REINDEX (CONCURRENTLY)"| PG
-    PG -.->|"evidence: bloat · unused · missing"| D
+    CFG[("Configuration<br/>pin SPKI + jeton bearer<br/>/etc/laya/tls · PGindexAI.yaml")]
 
-    %% --- configuration artifacts ---
-    TLSC -.->|"TLS material (served by the proxy)"| P
-    TLSC -.->|"SPKI SHA-256 → laya.tls_pinned_spki_sha256"| YAML
-    YAML -.->|"daemon refuses to start without https + pin"| D
+    %% --- cycle d'analyse (arêtes pleines) ---
+    PG ==>|"1 · preuves — aucune donnée"| D
+    D ==>|"2 · proposition — HTTPS, TLS épinglé (SPKI)"| P
+    P ==>|"3 · relais local — jeton vérifié par Laya"| L
+    L ==>|"4 · décision + confiance"| D
+    D ==>|"5 · DDL validée — CREATE · DROP · REINDEX CONCURRENTLY"| PG
 
+    %% --- configuration (une seule arête pointillée vers le canal) ---
+    CFG -.->|"pin SPKI · jeton bearer · matériel TLS"| CH
+
+    style CH fill:#f1f5f9,stroke:#94a3b8,color:#334155
     classDef svc  fill:#f5f3ff,stroke:#6d28d9;
     classDef db   fill:#eff6ff,stroke:#1d4ed8;
     classDef file fill:#f0fdf4,stroke:#15803d;
     class D,P,L svc;
     class PG db;
-    class TLSC,YAML file;
+    class CFG file;
