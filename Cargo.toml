@@ -30,3 +30,7 @@ thiserror = "2"
 serde_yaml = "0.9"
 dirs = "6"
 sqlparser = "0.52"
+
+[dev-dependencies]
+# Self-signed P-256 certificates for the laya-tls-proxy relay tests.
+rcgen = "0.13"

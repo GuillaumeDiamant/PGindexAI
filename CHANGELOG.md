@@ -32,6 +32,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **CodeQL #15 — CWE-287 (improper authentication of the Laya backend)**:
+  `laya-tls-proxy` now verifies, **before** the bearer probe, that the
+  process holding the backend port runs as the expected UID. The socket
+  owner's UID is read from `/proc/net/tcp{,6}` (LISTEN sockets, no
+  privilege needed — works under the proxy's `NoNewPrivileges`
+  hardening). New flag `--expected-backend-uid` (default: the proxy's
+  own real UID — Laya and the proxy run as the same user);
+  `install.sh` reads the declared `User=` of `laya.service` and passes
+  the resolved UID. Mismatch ⇒ **exit 5** (new exit code),
+  unverifiable ⇒ exit 3 (fail-closed). `install.sh` also promotes
+  `Wants=laya.service` to `Requires=laya.service` on the proxy unit.
+  Residual (accepted): an attacker running as Laya's own UID can still
+  read `laya.env` — the check targets **different**-UID local users.
+- **CodeQL #16 — CWE-732 (insecure permissions on TLS key install)**:
+  the key was previously staged via `sudo tee` + a later `chmod`,
+  leaving a window where the file existed with broader bits (other bits
+  set) before the final mode. `install.sh` now stages under a
+  `0750 root:$TARGET_USER` directory (`sudo install -d`), writes to a
+  `0600` `mktemp` staging file, and atomically moves it into place as
+  `0640 root:$TARGET_USER` (`sudo install`) — the key is never visible
+  at its final path with broader permissions. Verified live: an
+  attacker process polling concurrently read the key at mode 664 with
+  the old sequence, and never with the new one.
+- **CodeQL #17 — CWE-770 (uncontrolled resource consumption on the
+  proxy)**: two new bounds on `laya-tls-proxy` —
+  `--max-concurrent-relays` (default 64) caps concurrently relayed
+  connections via a `tokio::sync::Semaphore` (excess is dropped with a
+  warning log), and `--handshake-timeout-secs` (default 15) drops a
+  stalled TLS handshake so a client cannot hold a relay slot open
+  indefinitely.
+- **CodeQL #18 — CWE-829 (inclusion of functionality from untrusted
+  control sphere — observation table)**: the unused-index analysis keeps
+  its per-index clock in `pgindexai.known_indexes`. A local attacker
+  with `CREATE` on the database could pre-create that schema/table
+  (e.g. with a malicious `SECURITY INVOKER` trigger or poisoned clocks).
+  `ensure_observation_table()` (`src/db/queries.rs`) now applies a
+  trust check: untrusted schema or table owner (a role that is neither
+  the daemon's own role nor a superuser) ⇒ **fail CLOSED** — the whole
+  cycle is aborted with 0 proposals (no Laya call, no DDL). Trusted
+  objects ⇒ DDL only for what is missing, or none at all when both
+  exist. `install.sh` now pre-creates the schema and table as the
+  superuser and grants DML only (`USAGE` on the schema,
+  `SELECT, INSERT, DELETE` on the table) — the daemon role holds
+  `CREATE ON SCHEMA public` only, so the hardened path never needs DDL
+  privileges. 3 new live tests cover the attacker / superuser / daemon
+  cases (the planted trigger is proven never to fire).
+- **CodeQL #19 — CWE-441 (unqualified name resolver) — risk ACCEPTED**:
+  the resolver drops ambiguous or unresolvable unqualified names instead
+  of attributing them to `public`. The **residual risk is accepted** by
+  the operator (2026-12-04) and documented in
+  `docs/architecture/06-deployment.md` §7 "Accepted risks" and in
+  `src/db/queries.rs` (resolver comment): a database user can create a
+  TEMP table with the same name and columns as a protected table,
+  accumulate `pg_stat_statements` calls against it, then drop it — the
+  statistics row outlives the temp table, the name becomes unique in
+  the catalog, and the daemon may then attribute it to the protected
+  table and `CREATE INDEX` on it with its own privileges.
+- **CodeQL #20 — CWE-214 (bearer token visible in a process's argv
+  during config migration)**: `install.sh` migrated an existing
+  `laya:` section with `awk -v key="${LAYA_API_KEY}" …` — the bearer
+  token landed in `awk`'s ARGV, readable by any local user via `ps` or
+  `/proc/*/cmdline` while the command ran (it could then be reused to
+  authenticate to Laya). The token is now passed to `awk` through the
+  environment (prefix assignment, the same `psql_env` pattern already
+  used for the PostgreSQL password) and read inside the program with
+  `ENVIRON["LAYA_API_KEY"]` — it travels in envp only, never in argv.
+  The SPKI pin is public (a fingerprint of the public key) so it stays
+  on `-v`. Verified live with a fake `awk` that snapshots its own argv
+  and environment: the old pattern exposes the token in argv (1
+  occurrence), the new pattern does not (0) while the token is present
+  in the environment and the config is written with the correct
+  `api_key`.
+
 - **Demo install: rare interval parse error** (`sql/demo_schema.sql`):
   the `orders.order_date` and `users.last_login` generators built their
   random interval by float-to-text concatenation

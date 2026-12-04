@@ -23,7 +23,7 @@ PGindexAI continuously monitors your PostgreSQL databases, detects unused and fr
 12. **Hardened installer** `install.sh` (no `eval`, targeted pg_hba (peer), `shared_preload_libraries` merge, 0600 config with no secret by default, hardened systemd unit) + **`--dry-run`** mode + idempotent **`uninstall.sh`** (`--purge`, `--clean-legacy`)
 13. **Proposal cap** per cycle (`max_proposals_per_cycle`), audit log rotation (0640, loud failures), config validation with unknown-key warnings, **CI** (fmt / clippy `-D warnings` / test / shellcheck)
 14. **Authenticated decision channel** (CWE-306, v0.3.3) — a bearer token (`LAYA_API_KEY`) is sent on every `/v1/systemone` call; a `401` **fails closed** (proposal rejected, no DDL); `api_key: null` = explicit opt-out (unauthenticated channel, loud startup warning). The key is generated once at install (`openssl rand -hex 32`) into `/etc/laya/laya.env` (0640 `root:<user>`)
-15. **Pinned TLS channel in front of Laya** (CWE-306, v0.4.0) — `laya-tls-proxy` terminates TLS on `127.0.0.1:8443` (self-signed P-256, keypair under `/etc/laya/tls/`) and tunnels plaintext to `127.0.0.1:8080`; the daemon accepts **only the SPKI SHA-256** of that certificate (`laya.tls_pinned_spki_sha256`) and **fails closed** on any other; `https://` + pin are mandatory at config load (no plaintext fallback); at startup the probe-rejects-an-invalid-bearer check **aborts the proxy (exit 2) if a fake responder occupies the backend port**
+15. **Pinned TLS channel in front of Laya** (CWE-306, v0.4.0) — `laya-tls-proxy` terminates TLS on `127.0.0.1:8443` (self-signed P-256, keypair under `/etc/laya/tls/`) and tunnels plaintext to `127.0.0.1:8080`; the daemon accepts **only the SPKI SHA-256** of that certificate (`laya.tls_pinned_spki_sha256`) and **fails closed** on any other; `https://` + pin are mandatory at config load (no plaintext fallback); at startup the probe-rejects-an-invalid-bearer check **aborts the proxy (exit 2) if a fake responder occupies the backend port**, and the backend **owner check** (UID of the LISTEN socket, CWE-287) **aborts it (exit 5) if another local user holds the port**; relayed connections are capped (`--max-concurrent-relays`, default 64) and stalled TLS handshakes are dropped (`--handshake-timeout-secs`, default 15 s, CWE-770)
 
 ---
 
@@ -396,10 +396,10 @@ The script does the following automatically:
 | 1. Prerequisites | Checks PostgreSQL (with a **fail-fast admin-connection probe** — aborts **before any modification** with mode-specific diagnostics: peer `sudo -u postgres` or password `--pg-password`/`PG_PASSWORD`), Rust, sudo access |
 | 2. Laya service (**required**) | If the Laya binary + model are found on the machine, deploys the hardened `laya.service` unit and verifies `http://127.0.0.1:8080/health`; if missing, prints the **official install runbook** (laya.cpp release + Hugging Face model, SHA-256 verified) and offers to install in place (interactive prompt — a successful in-place install deploys the service in the **same run**); **aborts the install, before any database work, if Laya is still unavailable** |
 | 3. PostgreSQL | Detection via `SHOW config_file/hba_file/ssl`; **merges** `pg_stat_statements` into `shared_preload_libraries` (never overwrites); restarts if needed |
-| 4. Dedicated role | Creates `pgindexai` (non-superuser, **no password**); **adds** the `pg_ident` map `pgindexai_map: <your user> → pgindexai` and **prepends** the targeted line `local all pgindexai peer map=pgindexai_map` in `pg_hba.conf` |
+| 4. Dedicated role | Creates `pgindexai` (non-superuser, **no password**); **adds** the `pg_ident` map `pgindexai_map: <your user> → pgindexai` and **prepends** the targeted line `local all pgindexai peer map=pgindexai_map` in `pg_hba.conf`; least-privilege grants **plus the observation table** `pgindexai.known_indexes` pre-created by the superuser (DML only for the daemon — CWE-829, see 06-deployment §1) |
 | 5. Compilation | `cargo test --all-targets` (only with `--test`) + `cargo build --release` |
 | 6. Installation | Binary → `/usr/local/bin/pgindexai` (+ `laya-tls-proxy` → `/usr/local/bin/laya-tls-proxy`, v0.4.0) |
-| 7. TLS proxy (v0.4.0) | Generates the P-256 keypair → `/etc/laya/tls/` (key 0640 `root:<user>`), computes the **SPKI SHA-256 pin** of the certificate, deploys the **hardened** `laya-tls-proxy.service` (127.0.0.1:8443 → 127.0.0.1:8080, `After=laya.service`) and verifies the TLS channel end-to-end |
+| 7. TLS proxy (v0.4.0) | Generates the P-256 keypair → `/etc/laya/tls/` (key 0640 `root:<user>`), computes the **SPKI SHA-256 pin** of the certificate, deploys the **hardened** `laya-tls-proxy.service` (127.0.0.1:8443 → 127.0.0.1:8080, `Requires=laya.service`, `--expected-backend-uid <laya UID>`) and verifies the TLS channel end-to-end |
 | 8. Configuration | Generates `~/.config/PGindexAI/PGindexAI.yaml` as **0600** with `password: null` (no secret), `laya.url: https://127.0.0.1:8443` + the SPKI pin (existing configs are **migrated in place**: url → https, pin + `api_key` inserted) |
 | 9. systemd service | Deploys the **hardened** unit (MemoryMax, NoNewPrivileges, …) and enables it |
 | 10. Demo | Loads the demo schema and workload, transfers ownership to `pgindexai` |
@@ -533,10 +533,24 @@ v0.4.0 closes this with a **local TLS terminator + SPKI pinning**:
   ⇒ **exit 2** (fake responder detected). Unreachable/3xx/5xx backend ⇒
   **exit 3**. The bearer token stays as defense-in-depth on top of the
   pinned key.
+- **Backend owner check (CWE-287)**: before the probe, the proxy
+  verifies that the process holding the backend port runs as the expected
+  UID (`--expected-backend-uid`, default: the proxy's own UID — Laya and
+  the proxy run as the same user; `install.sh` reads it from the `User=`
+  of `laya.service`). The socket owner's UID comes from
+  `/proc/net/tcp{,6}` (no privilege needed). A different UID ⇒ **exit 5**
+  — a local user who captured the port while Laya was stopped would
+  otherwise receive the real bearer. `install.sh` also sets
+  `Requires=laya.service` on the proxy unit.
+- **Resource bounds (CWE-770)**: at most `--max-concurrent-relays`
+  (default 64) relayed connections at once (excess is dropped), and a
+  TLS handshake stalling beyond `--handshake-timeout-secs` (default 15 s)
+  is dropped.
 - **`install.sh`** generates the keypair, computes the pin
   (`openssl x509 -noout -pubkey | openssl pkey -pubin -outform der |
   openssl dgst -sha256`), installs `laya-tls-proxy.service`
-  (`After=laya.service`) and writes both the `https://` URL and the pin
+  (`Requires=laya.service`, `--expected-backend-uid <laya UID>`) and
+  writes both the `https://` URL and the pin
   into the daemon config (existing configs are migrated in place).
   `uninstall.sh` removes the unit, the keypair and the binary.
 
@@ -544,7 +558,10 @@ v0.4.0 closes this with a **local TLS terminator + SPKI pinning**:
 > Laya starts. Pinning rejects impersonation of the *channel* (a proxy
 > serving any other key fails the daemon's handshake); the startup probe
 > detects impersonation of the *backend* (a fake responder that accepts
-> the invalid probe token aborts the proxy). A process that races the
+> the invalid probe token aborts the proxy); the owner check (CWE-287)
+> detects a fake responder that *holds the port* across a Laya
+> restart — the LISTEN socket is owned by the attacker's UID, not
+> Laya's (exit 5). A process that races the
 > proxy for 8443 with a *different* key is rejected by the pin by
 > construction — the daemon never connects to it.
 

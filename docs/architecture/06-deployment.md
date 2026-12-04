@@ -87,6 +87,7 @@ one explicit purpose:
 | ownership of the target tables/indexes | DDL on those objects | everything |
 | membership in the predefined role **`pg_stat_scan_tables`** | right to call `pgstatindex()` — since **pgstattuple 1.5** this (full index scan) is restricted to superusers or members of this role | the physical bloat criterion only (`use_index_bloat: true`) |
 | membership in the predefined role **`pg_read_all_stats`** | right to READ the query text (and queryid) of statements executed by **another role** — `pg_stat_statements` hides them otherwise (literal `<insufficient privilege>` placeholder; PG16 `pg_stat_statements.c`: `is_allowed_role = has_privs_of_role(userid, ROLE_PG_READ_ALL_STATS)`) | the SARGable detector only — without it, a workload run by any other role is invisible to the daemon → **0 index proposals** |
+| `USAGE` on schema `pgindexai` + `SELECT, INSERT, DELETE` on `pgindexai.known_indexes` | the per-index **observation clock** of the unused-index analysis (first/last sight, so a brand-new index is never instantly DROP-eligible — CWE-841) | the unused-index analysis only |
 
 These are **least-privilege** choices: instead of promoting `pgindexai` to
 `SUPERUSER`, the daemon is granted the narrowest predefined roles that unlock
@@ -115,6 +116,35 @@ psql -U postgres -tAc \
    WHERE r.rolname IN ('pg_read_all_stats', 'pg_stat_scan_tables')
      AND g.rolname = 'pgindexai';"
 ```
+
+### Observation table (`pgindexai.known_indexes`) — trust model (CWE-829)
+
+The unused-index analysis keeps its per-index observation clock in
+`pgindexai.known_indexes`. The daemon role does **not** hold `CREATE` on
+the database (only `CREATE ON SCHEMA public`), so it cannot create the
+schema itself. `install.sh` therefore pre-creates both objects as the
+superuser and grants DML only (`USAGE` on the schema, `SELECT, INSERT,
+DELETE` on the table). At start of each cycle the daemon's
+`ensure_observation_table()` (`src/db/queries.rs`) applies a trust check
+and acts accordingly:
+
+| Pre-existing state | Daemon behavior |
+|--------------------|-----------------|
+| schema absent | creates schema + table (requires `CREATE ON DATABASE` — the non-hardened path) |
+| schema owned by a non-superuser other role | **fail CLOSED** — no DDL this cycle (a local user may have planted malicious `SECURITY INVOKER` triggers or poisoned clocks) |
+| trusted schema (daemon or superuser), table absent | creates the table only |
+| trusted schema, table owned by a non-superuser other role | **fail CLOSED** — no DDL this cycle |
+| schema **and** table owned by the daemon or a superuser | **no DDL at all** — the hardened path above: DML only |
+
+A "fail CLOSED" cycle means the whole analysis is aborted with an error
+that cites CWE-829: the cycle produces **0 proposals** — no Laya call,
+no DDL of any kind (the daemon stays up and retries on the next cycle).
+To recover:
+`DROP SCHEMA pgindexai CASCADE` as superuser, then re-run `install.sh`
+(or recreate the objects as the daemon's role). Verified live on
+PostgreSQL 16: an attacker-owned schema with a planted `SECURITY INVOKER`
+trigger is refused (the trigger never fires), a superuser-owned one is
+accepted with zero DDL, and a daemon-owned one is accepted.
 
 ## 2. Starting the Laya server
 
@@ -448,6 +478,26 @@ Each DDL action type is controlled by a flag in the config:
 9. **Laya**: the deep health check (`deep_health()`) validates the decision
    pipeline before each batch — a "dead" Laya server that still answers
    simple HTTP probes will be detected
+
+### Accepted risks
+
+- **Induced index creation on a protected table** (CWE-441 "confused
+  deputy", CodeQL #19 — **risk accepted by the operator on 2026-12-04**):
+  a database user who can already query a protected table can induce the
+  daemon to `CREATE INDEX` on it. Attack: create a TEMP table with the
+  same name and columns, query it until it accumulates
+  `pg_stat_statements.calls`, then drop it (or end the session). The
+  statistics row outlives the temp table; the unqualified-name resolver
+  (`get_missing_sargable_indexes`, `src/db/queries.rs`) then attributes
+  the name to the unique remaining table. Impact: bounded disk + I/O
+  consumption during the index build, on a table the user can already
+  read — no data exposure, no destructive DDL, no privilege gain.
+  `pg_stat_statements` retains the query text, not the catalog state of
+  each past execution, so no signal can distinguish the two cases. The
+  induced index still passes the Laya decision gate
+  (`min_confidence`), the per-cycle proposal budget, and the daemon's
+  own later unused-index DROP analysis (it is dropped again if it ends
+  up unused).
 
 ## 8. Deployment architecture
 

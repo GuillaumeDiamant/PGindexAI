@@ -194,6 +194,29 @@ The proxy also probes the backend at startup (invalid bearer must yield
 | 2xx | **exit 2** — fake responder, refuse to serve |
 | unreachable / 3xx / 5xx | **exit 3** — backend unusable |
 | TLS material unreadable / bind failure | **exit 4** |
+| backend LISTEN socket held by an unexpected UID | **exit 5** — CWE-287, refuse to serve |
+
+**Backend owner check (CWE-287)** — before the probe, the proxy
+verifies that the process holding the backend port runs as the expected
+UID (flag `--expected-backend-uid`, default: the proxy's own real UID —
+in the PGindexAI layout Laya and the proxy run as the same user;
+`install.sh` computes it from the `User=` of `laya.service`). The
+socket owner's UID is published by the kernel in `/proc/net/tcp{,6}`
+(column 8, LISTEN sockets) — readable without privilege, so the check
+works under the proxy's `NoNewPrivileges` hardening. A local user who
+captures the port while Laya is stopped owns the socket with a
+DIFFERENT UID and would receive the real bearer if served; the proxy
+refuses (exit 5) and `Restart=on-failure` keeps retrying until the
+genuine Laya holds the port. `install.sh` also sets
+`Requires=laya.service` on the proxy unit (was `Wants=`).
+
+**Resource bounds (CWE-770)** — two limits cap what a local client can
+extract from the proxy:
+
+| Flag | Default | Effect |
+|------|---------|--------|
+| `--max-concurrent-relays` | 64 | a `tokio::sync::Semaphore` bounds the number of concurrently relayed connections; an excess connection is dropped immediately (`shutdown`) with a warning log |
+| `--handshake-timeout-secs` | 15 | an incoming TLS handshake that does not complete within the window is dropped — a client cannot hold a relay slot open by stalling the handshake |
 
 ---
 

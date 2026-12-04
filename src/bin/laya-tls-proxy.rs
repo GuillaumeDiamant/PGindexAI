@@ -20,21 +20,31 @@
 //! - The bearer token (`LAYA_API_KEY`) is still enforced by Laya itself —
 //!   defense-in-depth on top of the pinned key.
 //! - **Startup probe (fail-closed)**: before serving a single TLS
-//!   connection, the proxy POSTs an *invalid* bearer to the backend's
-//!   `/v1/systemone`. A real Laya with `LAYA_API_KEY` set answers 4xx →
-//!   OK. A 2xx means something that accepts anything (a fake responder on
-//!   port 8080) — the proxy aborts with exit code 2. Unreachable backend
-//!   or 3xx/5xx → exit code 3.
+//!   connection, the proxy verifies the backend in TWO independent ways:
+//!   1. **Socket ownership** (CWE-287): the process holding the LISTEN
+//!      socket on the backend port must run as the expected UID (default:
+//!      the proxy's own real UID — in the PGindexAI deployment Laya runs
+//!      as the same user). A local user who captured the port while Laya
+//!      was stopped has a different UID → abort.
+//!   2. **Bearer rejection**: the proxy POSTs an *invalid* bearer to the
+//!      backend's `/v1/systemone`. A real Laya with `LAYA_API_KEY` set
+//!      answers 4xx → OK. A 2xx means something that accepts anything
+//!      (a fake responder) → abort.
+//!
+//!   Unreachable backend, 3xx/5xx, or an unverifiable socket owner →
+//!   abort (fail-closed).
 //!
 //! Exit codes:
 //! - `0`  clean shutdown (SIGINT/SIGTERM)
 //! - `2`  fake responder detected (backend accepted an invalid bearer)
-//! - `3`  backend unreachable, or answered 3xx/5xx
+//! - `3`  backend unreachable / 3xx/5xx / socket owner undetermined
 //! - `4`  TLS material unreadable, or listen address not bindable
+//! - `5`  the process listening on the backend port has an unexpected UID
 
 #![deny(warnings)]
 
 use std::net::SocketAddr;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -43,7 +53,7 @@ use std::time::Duration;
 use clap::Parser;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::ParsedCertificate;
-use tokio::io::copy_bidirectional;
+use tokio::io::{copy_bidirectional, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::server::TlsAcceptor;
 use tracing::{debug, error, info, warn};
@@ -74,6 +84,22 @@ struct Cli {
     /// Timeout in seconds for the startup backend probe.
     #[arg(long, default_value_t = 5)]
     probe_timeout_secs: u64,
+
+    /// Expected UID of the process listening on the backend port (CWE-287).
+    /// Default: this proxy's own real UID — in the PGindexAI layout Laya and
+    /// the proxy run as the same user.
+    #[arg(long)]
+    expected_backend_uid: Option<u32>,
+
+    /// Maximum number of concurrent relayed connections (CWE-770); excess
+    /// connections are dropped immediately.
+    #[arg(long, default_value_t = 64)]
+    max_concurrent_relays: u32,
+
+    /// Timeout in seconds for the TLS handshake of an incoming connection
+    /// (CWE-770): a client that stalls the handshake is dropped.
+    #[arg(long, default_value_t = 15)]
+    handshake_timeout_secs: u64,
 }
 
 /// Outcome of the startup probe against the plaintext backend.
@@ -87,6 +113,67 @@ enum ProbeOutcome {
     AcceptedInvalidBearer,
     /// The backend was unreachable, or answered 3xx/5xx — unusable either way.
     Unusable,
+}
+
+/// UID of the process that owns the LISTEN socket on `port` (CWE-287,
+/// CodeQL #15).
+///
+/// The kernel publishes the socket owner's UID in the socket tables
+/// themselves (`/proc/net/tcp{,6}`, column 8) — readable without privilege.
+/// `Ok(None)` = nobody is listening on the port (yet); `Err` = the tables
+/// could not be read. The caller treats both as fail-closed.
+fn backend_listener_uid(port: u16) -> Result<Option<u32>, String> {
+    let mut found: Option<u32> = None;
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let data = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        for line in data.lines().skip(1) {
+            // columns: sl local_address rem_address st tx:rx tr:tm retrnsmt uid timeout inode
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let (local, st, uid) = match (f.get(1), f.get(3), f.get(7)) {
+                (Some(l), Some(s), Some(u)) => (*l, *s, *u),
+                _ => continue,
+            };
+            if st != "0A" {
+                continue; // LISTEN sockets only
+            }
+            let port_hex = local.rsplit(':').next().unwrap_or("");
+            if u16::from_str_radix(port_hex, 16).ok() != Some(port) {
+                continue;
+            }
+            found = Some(
+                uid.parse::<u32>()
+                    .map_err(|_| format!("invalid uid '{uid}' in {path}"))?,
+            );
+        }
+    }
+    Ok(found)
+}
+
+/// Outcome of the socket-ownership check (CWE-287). A pure classification
+/// so every branch is unit-testable without a live socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OwnerCheck {
+    /// The LISTEN socket is held by the expected UID — safe to proceed.
+    Trusted,
+    /// A DIFFERENT UID holds the socket — a fake responder may have
+    /// captured the port while Laya is stopped.
+    UnexpectedUid { found: u32, expected: u32 },
+    /// Nobody is listening on the backend port (Laya not up yet).
+    NotListening,
+    /// The socket tables could not be read (non-Linux?) — fail closed.
+    Unverifiable(String),
+}
+
+fn classify_backend_owner(port: u16, expected_uid: u32) -> OwnerCheck {
+    match backend_listener_uid(port) {
+        Ok(Some(uid)) if uid == expected_uid => OwnerCheck::Trusted,
+        Ok(Some(uid)) => OwnerCheck::UnexpectedUid {
+            found: uid,
+            expected: expected_uid,
+        },
+        Ok(None) => OwnerCheck::NotListening,
+        Err(e) => OwnerCheck::Unverifiable(e),
+    }
 }
 
 /// POST an invalid bearer to the backend's `/v1/systemone` and classify the
@@ -150,15 +237,31 @@ fn spki_sha256_hex(cert: &CertificateDer<'_>) -> Option<String> {
     Some(digest.as_ref().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// One relayed connection: TLS handshake, then a byte-for-byte bidirectional
-/// copy to the plaintext backend.
-async fn relay(acceptor: TlsAcceptor, tcp: TcpStream, peer: SocketAddr, backend: SocketAddr) {
-    let mut stream = match acceptor.accept(tcp).await {
-        Ok(s) => s,
-        Err(e) => {
+/// One relayed connection: TLS handshake (time-bounded, CWE-770), then a
+/// byte-for-byte bidirectional copy to the plaintext backend. The caller
+/// holds a relay permit for the whole lifetime of the connection — that is
+/// what bounds the concurrent-connection budget (CWE-770).
+#[allow(clippy::too_many_arguments)]
+async fn relay(
+    acceptor: TlsAcceptor,
+    tcp: TcpStream,
+    peer: SocketAddr,
+    backend: SocketAddr,
+    handshake_timeout: Duration,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    let mut stream = match tokio::time::timeout(handshake_timeout, acceptor.accept(tcp)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
             // Expected for any client that does not present the pinned key —
             // the daemon would have rejected the handshake on its side too.
             debug!("TLS handshake from {peer} failed: {e}");
+            return;
+        }
+        Err(_) => {
+            warn!(
+                "TLS handshake from {peer} timed out after {handshake_timeout:?} — dropped (CWE-770)"
+            );
             return;
         }
     };
@@ -177,6 +280,47 @@ async fn relay(acceptor: TlsAcceptor, tcp: TcpStream, peer: SocketAddr, backend:
     }
 }
 
+/// Accept loop with a concurrency budget (CWE-770, CodeQL #17): at most
+/// `max_concurrent_relays` connections are served (handshake included);
+/// the rest are dropped immediately. A stalled TLS handshake is capped by
+/// `handshake_timeout`, so a stalled client cannot pin a permit forever.
+async fn accept_loop(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    backend: SocketAddr,
+    max_concurrent_relays: usize,
+    handshake_timeout: Duration,
+) {
+    let sem = Arc::new(tokio::sync::Semaphore::new(max_concurrent_relays));
+    loop {
+        let (mut tcp, peer) = match listener.accept().await {
+            Ok(c) => c,
+            Err(e) => {
+                warn!("accept failed: {e}");
+                continue;
+            }
+        };
+        let permit = match sem.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                warn!(
+                    "relay cap reached ({max_concurrent_relays}) — dropping connection from {peer} (CWE-770)"
+                );
+                let _ = tcp.shutdown().await;
+                continue;
+            }
+        };
+        tokio::spawn(relay(
+            acceptor.clone(),
+            tcp,
+            peer,
+            backend,
+            handshake_timeout,
+            permit,
+        ));
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -187,9 +331,59 @@ async fn main() -> ExitCode {
 
     let cli = Cli::parse();
 
-    // 1) Startup probe — fail closed against a fake responder on the
-    //    backend port. This is the residual-risk closure for the "local user
-    //    binds 8080 before Laya starts" attack model.
+    // 1a) Socket-ownership verification (CWE-287, CodeQL #15): a local user
+    //     who captured the backend port while Laya was stopped owns the
+    //     LISTEN socket with a DIFFERENT UID. Refuse to serve traffic to
+    //     them — they would receive the real bearer and could answer
+    //     fabricated decisions. Default expectation: the proxy's own UID
+    //     (the PGindexAI layout runs Laya as the same user).
+    let expected_uid = match cli.expected_backend_uid {
+        Some(u) => u,
+        None => match std::fs::metadata("/proc/self") {
+            Ok(m) => m.uid(),
+            Err(e) => {
+                error!(
+                    "cannot determine my own UID (default for the backend owner check): {e} — \
+                     fail closed (exit code 3)"
+                );
+                return ExitCode::from(3);
+            }
+        },
+    };
+    match classify_backend_owner(cli.backend.port(), expected_uid) {
+        OwnerCheck::Trusted => {
+            info!(
+                "backend owner check OK — port {} is held by the expected UID {expected_uid}",
+                cli.backend.port()
+            );
+        }
+        OwnerCheck::UnexpectedUid { found, expected } => {
+            error!(
+                "backend owner check FAILED — the process listening on {} runs as UID {found}, \
+                 expected {expected}. A fake responder may hold the port while Laya is stopped \
+                 (CWE-287). Aborting (exit code 5).",
+                cli.backend
+            );
+            return ExitCode::from(5);
+        }
+        OwnerCheck::NotListening => {
+            error!(
+                "no process is listening on port {} — is Laya up? Aborting (exit code 3).",
+                cli.backend.port()
+            );
+            return ExitCode::from(3);
+        }
+        OwnerCheck::Unverifiable(e) => {
+            error!(
+                "cannot verify the owner of the socket on port {}: {e}. Fail closed (exit code 3).",
+                cli.backend.port()
+            );
+            return ExitCode::from(3);
+        }
+    }
+
+    // 1b) Startup probe — fail closed against a fake responder on the
+    //     backend port (second, independent layer of the same check).
     match probe_backend(cli.backend, Duration::from_secs(cli.probe_timeout_secs)).await {
         ProbeOutcome::Rejected => {
             info!(
@@ -286,34 +480,31 @@ async fn main() -> ExitCode {
     };
 
     info!(
-        "laya-tls-proxy ready: {} (TLS) → {} (plaintext)",
-        cli.listen, cli.backend
+        "laya-tls-proxy ready: {} (TLS) → {} (plaintext) — max {} concurrent relays, \
+         TLS handshake timeout {}s",
+        cli.listen, cli.backend, cli.max_concurrent_relays, cli.handshake_timeout_secs
     );
 
     let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .expect("install SIGTERM handler");
 
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let (tcp, peer) = match accepted {
-                    Ok(c) => c,
-                    Err(e) => {
-                        warn!("accept failed: {e}");
-                        continue;
-                    }
-                };
-                tokio::spawn(relay(acceptor.clone(), tcp, peer, cli.backend));
-            }
-            _ = tokio::signal::ctrl_c() => {
-                info!("SIGINT received — shutting down");
-                break;
-            }
-            _ = terminate.recv() => {
-                info!("SIGTERM received — shutting down");
-                break;
-            }
+    let serve = accept_loop(
+        listener,
+        acceptor,
+        cli.backend,
+        cli.max_concurrent_relays as usize,
+        Duration::from_secs(cli.handshake_timeout_secs),
+    );
+    tokio::select! {
+        _ = serve => {
+            info!("accept loop ended — shutting down");
+        }
+        _ = tokio::signal::ctrl_c() => {
+            info!("SIGINT received — shutting down");
+        }
+        _ = terminate.recv() => {
+            info!("SIGTERM received — shutting down");
         }
     }
 
@@ -413,5 +604,178 @@ mod tests {
             probe_backend(addr, Duration::from_secs(2)).await,
             ProbeOutcome::Unusable
         );
+    }
+
+    // ── CWE-287 (CodeQL #15): socket-ownership check ────────────────────
+
+    fn own_uid() -> u32 {
+        std::fs::metadata("/proc/self")
+            .expect("stat /proc/self")
+            .uid()
+    }
+
+    /// A listener bound in-process is attributed to our own UID, and a
+    /// different expected UID must be flagged as a fake responder.
+    #[tokio::test]
+    async fn owner_check_trusts_own_listener() {
+        if !std::path::Path::new("/proc/net/tcp").exists() {
+            return; // non-Linux: /proc socket tables not available
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let uid = backend_listener_uid(port)
+            .expect("read socket tables")
+            .expect("a listener exists");
+        assert_eq!(uid, own_uid());
+        assert_eq!(classify_backend_owner(port, own_uid()), OwnerCheck::Trusted);
+        let other = own_uid().wrapping_add(1);
+        assert_eq!(
+            classify_backend_owner(port, other),
+            OwnerCheck::UnexpectedUid {
+                found: uid,
+                expected: other
+            }
+        );
+    }
+
+    /// Nobody listening on the port → NotListening (the proxy exits 3).
+    #[test]
+    fn owner_check_flags_port_without_listener() {
+        if !std::path::Path::new("/proc/net/tcp").exists() {
+            return;
+        }
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().expect("local addr").port();
+        drop(l);
+        assert_eq!(
+            classify_backend_owner(port, own_uid()),
+            OwnerCheck::NotListening
+        );
+    }
+
+    // ── CWE-770 (CodeQL #17): handshake timeout + relay cap ─────────────
+
+    /// Self-signed P-256 test certificate (SAN: localhost + 127.0.0.1) and
+    /// the matching rustls server config.
+    fn test_server_material() -> (Arc<rustls::ServerConfig>, CertificateDer<'static>) {
+        use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair};
+        let key_pair = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
+        // `CertificateParams::new` maps IPs to SAN IPAddress entries for us.
+        let mut params =
+            CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+                .expect("params");
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let cert = params.self_signed(&key_pair).expect("self-sign");
+        let cert_pem = cert.pem();
+        let key_pem = key_pair.serialize_pem();
+        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_pem.as_bytes())
+            .collect::<Result<_, _>>()
+            .expect("certs");
+        let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
+            .expect("parse key")
+            .expect("a key");
+        let cfg = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(certs.clone(), key)
+                .expect("server config"),
+        );
+        (cfg, certs[0].clone())
+    }
+
+    /// A test accept loop on an ephemeral port, with the given budget.
+    async fn test_acceptor(
+        backend: SocketAddr,
+        max_relays: usize,
+        handshake_timeout: Duration,
+    ) -> (
+        SocketAddr,
+        Arc<rustls::ServerConfig>,
+        CertificateDer<'static>,
+    ) {
+        let (cfg, cert) = test_server_material();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(accept_loop(
+            listener,
+            TlsAcceptor::from(cfg.clone()),
+            backend,
+            max_relays,
+            handshake_timeout,
+        ));
+        (addr, cfg, cert)
+    }
+
+    /// A client that stalls the TLS handshake must be dropped after the
+    /// handshake timeout (CWE-770) — EOF for the client.
+    #[tokio::test]
+    async fn stalled_handshake_is_dropped_after_timeout() {
+        let (addr, _cfg, _cert) = test_acceptor(
+            "127.0.0.1:9".parse().expect("backend addr"),
+            4,
+            Duration::from_millis(400),
+        )
+        .await;
+        let mut tcp = TcpStream::connect(addr).await.expect("connect");
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(5), tcp.read(&mut buf))
+            .await
+            .expect("server must close within 5s")
+            .expect("read");
+        assert_eq!(n, 0, "stalled handshake must end in EOF");
+    }
+
+    /// With a cap of 1 relay, a stalled client holds the only permit and a
+    /// second client must be dropped immediately (CWE-770).
+    #[tokio::test]
+    async fn relay_cap_rejects_excess_connections() {
+        let (addr, _cfg, _cert) = test_acceptor(
+            "127.0.0.1:9".parse().expect("backend addr"),
+            1,
+            Duration::from_secs(30), // long: the stalled client keeps its permit
+        )
+        .await;
+        let a = TcpStream::connect(addr).await.expect("connect A");
+        tokio::time::sleep(Duration::from_millis(300)).await; // let A's permit be acquired
+        let mut b = TcpStream::connect(addr).await.expect("connect B");
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(2), b.read(&mut buf))
+            .await
+            .expect("the cap must reject promptly")
+            .expect("read");
+        assert_eq!(n, 0, "excess connection must be dropped");
+        drop(a);
+    }
+
+    /// The relay still forwards a real request to the plaintext backend
+    /// (regression guard for the handshake/permit changes).
+    #[tokio::test]
+    async fn relay_forwards_a_request_to_the_backend() {
+        let (backend, _bh) = mock_backend(
+            "401 Unauthorized",
+            r#"{"error":"Invalid or missing bearer token"}"#,
+        )
+        .await;
+        let (addr, _cfg, cert) = test_acceptor(backend, 4, Duration::from_secs(5)).await;
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.add(cert).expect("add cert");
+        let client_cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+        let tcp = TcpStream::connect(addr).await.expect("connect");
+        let mut tls = connector
+            .connect(
+                rustls::pki_types::ServerName::try_from("localhost").expect("server name"),
+                tcp,
+            )
+            .await
+            .expect("TLS handshake");
+        let req = b"POST /v1/systemone HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        tls.write_all(req).await.expect("write");
+        let mut buf = Vec::new();
+        tls.read_to_end(&mut buf).await.expect("read");
+        let s = String::from_utf8(buf).expect("utf8");
+        assert!(s.starts_with("HTTP/1.1 401"), "unexpected response: {s}");
     }
 }
