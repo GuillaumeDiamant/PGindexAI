@@ -72,7 +72,7 @@ flowchart TB
     end
 
     subgraph PBIN["laya-tls-proxy (2nd Rust bin — src/bin/laya-tls-proxy.rs, v0.4.0)"]
-        PX["<b>TLS terminator</b><br/>TLS 127.0.0.1:8443 → plaintext 127.0.0.1:8080<br/>serves /etc/laya/tls/cert.pem (P-256)<br/>startup probe: invalid bearer ⇒ 4xx OK · 2xx ⇒ exit 2 (fake)<br/>unreachable / 3xx / 5xx ⇒ exit 3 · TLS material ⇒ exit 4"]
+        PX["<b>TLS terminator</b><br/>TLS 127.0.0.1:8443 → plaintext 127.0.0.1:8080<br/>serves /etc/laya/tls/cert.pem (P-256)<br/>startup: backend LISTEN-socket UID check (mismatch ⇒ exit 5)<br/>then invalid-bearer probe: 2xx ⇒ exit 2 (fake) · unreachable / 3xx / 5xx ⇒ exit 3 · TLS material ⇒ exit 4<br/>capped relays (64) + 15 s handshake timeout"]
     end
 
     LAYA["<b>Laya Server (AI)</b><br/>http://127.0.0.1:8080 (plaintext, localhost)<br/>POST /v1/systemone"]
