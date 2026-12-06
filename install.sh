@@ -878,6 +878,28 @@ check_openssl() {
 }
 
 # ─────────────────────────────────────────────
+# Custom-mode pre-check — run BEFORE Laya setup and the compile:
+#   in custom mode the target database must already exist, and a
+#   missing DB must not cost a 2 GB Laya download or a ten-minute
+#   cargo build. Demo mode returns immediately — the installer
+#   creates the demo database later (ensure_target_db).
+# ─────────────────────────────────────────────
+check_custom_db_exists() {
+    if $INSTALL_DEMO; then
+        return 0
+    fi
+    step "Checking the target database '$TARGET_DB' exists (custom mode)..."
+    local present
+    present="$(pg_show "SELECT 1 FROM pg_database WHERE datname = '$TARGET_DB'")"
+    if [[ -z "$present" ]]; then
+        error "Database '$TARGET_DB' does not exist — custom mode requires a pre-existing database."
+        error "Create it first (CREATE DATABASE $TARGET_DB;) or re-run the installer with --demo."
+        exit 1
+    fi
+    info "Database '$TARGET_DB' present — continuing"
+}
+
+# ─────────────────────────────────────────────
 # Step 1: PostgreSQL (dedicated role, targeted hba, pg_stat_statements)
 # ─────────────────────────────────────────────
 # ensure_target_db — demo mode: create '$TARGET_DB' if missing (previous
@@ -2599,6 +2621,11 @@ main() {
     check_openssl
     echo ""
     resolve_demo_choice
+    echo ""
+    # Fail-fast: in custom mode the target database must already exist —
+    # check it BEFORE the expensive steps (Laya download, compile).
+    # ensure_target_db remains the gate at the database step itself.
+    check_custom_db_exists
     echo ""
     # Hard prerequisite: Laya must be available BEFORE the target database
     # is created or attached — no database work without the decision
