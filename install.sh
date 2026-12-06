@@ -1289,9 +1289,14 @@ setup_postgresql() {
 }
 
 # ─────────────────────────────────────────────
-# Step 2: Compilation & installation
+# Step 2a: compile pgindexai (fail-fast — BEFORE any database work)
+#   The longest, most failure-prone step (cargo network, toolchain) now
+#   runs on a machine that is not modified yet: a failure aborts with
+#   nothing to roll back (no role, no pg_hba edit, no PG restart). The
+#   short binary + directory install keeps its original position, right
+#   before the TLS proxy step (Step 2b).
 # ─────────────────────────────────────────────
-build_and_install() {
+build_daemon() {
     local repo_dir
     repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     # Under root: compile AS the target user (cargo in their home, target/ in their name)
@@ -1305,9 +1310,9 @@ build_and_install() {
     fi
 
     # --test gate: run the full suite BEFORE anything is installed; a failing
-    # test aborts the installation (the binary is not copied, the service is
-    # not started). Dry-run: the suite is echoed, not run (nothing is
-    # verifiable without executing it).
+    # test aborts the installation (no database step has run yet, the binary
+    # is not copied, the service is not started). Dry-run: the suite is
+    # echoed, not run (nothing is verifiable without executing it).
     if $RUN_TESTS; then
         step "Running the test suite (cargo test --all-targets)..."
         echo "  Heads-up: the full suite can take about ten minutes — please wait."
@@ -1334,7 +1339,19 @@ build_and_install() {
     else
         ( cd "$repo_dir" && run cargo build --release )
     fi
-    info "Compilation finished"
+    info "Compilation finished — the binaries are installed after the database steps"
+}
+
+# ─────────────────────────────────────────────
+# Step 2b: install binaries + directories
+#   Short, local, low-risk — deliberately kept AFTER the database steps
+#   (original position, right before the TLS proxy) so the long
+#   compilation does not sit in the middle of the database work.
+#   Needs Step 2a's target/release/ output.
+# ─────────────────────────────────────────────
+install_binaries() {
+    local repo_dir
+    repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
     step "Installing the binary → $BIN_PATH"
     sudo_note "the binary goes to a system path (/usr/local/bin) — copying and chmodding it needs sudo"
@@ -2589,9 +2606,14 @@ main() {
     # `set -e`, a non-zero return stops the script before setup_postgresql).
     setup_laya_service
     echo ""
+    # Fail-fast: the long, failure-prone compilation runs BEFORE any
+    # database work — a cargo/toolchain failure aborts on an unmodified
+    # machine (nothing to roll back).
+    build_daemon
+    echo ""
     setup_postgresql
     echo ""
-    build_and_install
+    install_binaries
     echo ""
     # v0.4.0: the pinned TLS channel must exist BEFORE the config is
     # written (the pin computed here is the one the config will carry).
