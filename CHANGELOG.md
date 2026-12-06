@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-06
+
 ### Added
 
 - **Demo tooling**: new `sql/rerun_demo.sh` — one command to reset and
