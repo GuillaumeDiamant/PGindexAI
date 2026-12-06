@@ -1260,6 +1260,32 @@ setup_postgresql() {
         warn "          then re-run ./install.sh (idempotent)"
         warn "────────────────────────────────────────────────────────────────"
     fi
+
+    # pgstattuple — OPTIONAL extension. The installer deliberately does NOT
+    # create it: it only prepared the least-privilege grant (setup_role).
+    # Demo mode: sql/demo_schema.sql creates it — report the real state.
+    # Custom mode: the extension is per-database and its activation is a cost
+    # decision the installer will not make on the operator's behalf.
+    if pg_psql -d "$TARGET_DB" -tAc "SELECT 1 FROM pg_extension WHERE extname = 'pgstattuple'" 2>/dev/null | grep -q 1; then
+        info "pgstattuple is already active in '$TARGET_DB' (physical bloat detection enabled)."
+    elif $INSTALL_DEMO; then
+        info "pgstattuple will be created by the demo schema (physical bloat detection enabled)."
+    else
+        info "────────────────────────────────────────────────────────────────"
+        info "pgstattuple — OPTIONAL extension, NOT installed by this script."
+        info "Physical bloat detection stays OFF (legacy heuristic only)."
+        info "Why we leave it to you:"
+        info "  1. Least privilege — the daemon role (pgindexai) can never create"
+        info "     extensions: no CREATE on the database, never a superuser."
+        info "  2. Scope — the extension is per-database; creating it inside a"
+        info "     pre-existing production database is a decision for the operator."
+        info "  3. Cost — pgstatindex() performs a FULL INDEX SCAN; enabling it"
+        info "     has a measurable query cost on large indexes."
+        info "The prerequisite grant (pg_stat_scan_tables) is already in place,"
+        info "so enabling it is one command — no restart, no superuser:"
+        info "  sudo -u $POSTGRES_USER psql -d $TARGET_DB -c \"CREATE EXTENSION IF NOT EXISTS pgstattuple;\""
+        info "────────────────────────────────────────────────────────────────"
+    fi
 }
 
 # ─────────────────────────────────────────────
