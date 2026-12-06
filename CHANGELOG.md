@@ -30,7 +30,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rides in the payload: the bearer token is a header, never part of the
   body.
 
+- **pgstattuple disclaimer banner (custom mode)** (`install.sh`): when
+  the `pgstattuple` extension is not active in the target database, the
+  installer now prints a banner explaining that the extension is
+  **optional and NOT installed by the script** — physical bloat
+  detection stays OFF (legacy heuristic only) — and why it is left to
+  the operator: least privilege (the daemon role can never create
+  extensions), scope (the extension is per-database; activating it in a
+  pre-existing production database is an operator decision), and cost
+  (`pgstatindex()` performs a FULL INDEX SCAN). The prerequisite grant
+  (`pg_stat_scan_tables`) is already in place, so enabling it is one
+  command — no restart, no superuser. Demo mode is unaffected: the demo
+  schema creates the extension.
+
+- **Pause + highlighted title on that banner** (`install.sh`, custom
+  mode): the banner is the only moment the operator reads the
+  activation command, so it now waits for a keypress when a terminal is
+  available (any key resumes; piped runs — `curl | bash`, CI — have no
+  tty and skip it silently, same convention as the interactive
+  prompts). The title line is blinked (ANSI SGR 5 + bold): zero wall
+  time, and terminals without blink support render it plain — never
+  broken.
+
+### Changed
+
+- **Install order — the daemon is compiled BEFORE the database steps**
+  (`install.sh`): the installer used to set up PostgreSQL (dedicated
+  role, targeted `pg_hba.conf`, target database) before compiling, so a
+  broken toolchain or a failing `cargo test` was only discovered after
+  the machine had been modified. The build is now split in two:
+  `build_daemon` (compile + `--test` gate) runs before any database
+  step, and `install_binaries` (binary copy + directories) stays where
+  it was, right before the TLS proxy setup. The live cargo tests are
+  hermetic (they probe the local socket and skip cleanly when the demo
+  database is absent — same as CI), and the database steps need no
+  binary (pure `psql`/`systemd`), so the reorder is safe; a failing
+  build now aborts on an unmodified machine.
+
 ### Fixed
+
+- **Custom mode: a missing target database no longer costs the whole
+  run** (`install.sh`): the existence gate already existed
+  (`ensure_target_db`), but it ran inside `setup_postgresql` — after
+  the Laya download and the ~10-minute cargo build. New
+  `check_custom_db_exists()` re-runs the same query (same error
+  message) right after the demo/custom choice, before Laya and the
+  compile; demo mode returns immediately (the installer creates the
+  demo database later). `ensure_target_db` stays as the authoritative
+  gate at the database step itself.
 
 - **CodeQL #15 — CWE-287 (improper authentication of the Laya backend)**:
   `laya-tls-proxy` now verifies, **before** the bearer probe, that the
