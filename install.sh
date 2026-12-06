@@ -1294,7 +1294,11 @@ setup_postgresql() {
         info "pgstattuple will be created by the demo schema (physical bloat detection enabled)."
     else
         info "────────────────────────────────────────────────────────────────"
-        info "pgstattuple — OPTIONAL extension, NOT installed by this script."
+        # Title line: blink it (ANSI SGR 5 + bold) — the one line the
+        # operator must not miss. Terminals without blink support render
+        # it plain (never broken); the pause below still gives time to
+        # read. Zero wall time, unlike an animated show/hide loop.
+        info "\033[5m\033[1mpgstattuple — OPTIONAL extension, NOT installed by this script.\033[0m"
         info "Physical bloat detection stays OFF (legacy heuristic only)."
         info "Why we leave it to you:"
         info "  1. Least privilege — the daemon role (pgindexai) can never create"
@@ -1307,6 +1311,18 @@ setup_postgresql() {
         info "so enabling it is one command — no restart, no superuser:"
         info "  sudo -u $POSTGRES_USER psql -d $TARGET_DB -c \"CREATE EXTENSION IF NOT EXISTS pgstattuple;\""
         info "────────────────────────────────────────────────────────────────"
+
+        # Interactive pause: this is the only moment the operator reads the
+        # activation command — wait for a keypress when a terminal is
+        # available. Piped runs ('curl | bash', CI) have no tty: read would
+        # EOF immediately, so skip silently (same convention as ask()).
+        if ( : </dev/tty ) 2>/dev/null; then
+            # NB: read -p prints the prompt RAW (no escape interpretation) —
+            # the color codes must go through echo -e, like every other line.
+            echo -ne "  ${YELLOW}[pause]${NC} Press any key to continue... "
+            IFS= read -r -n 1 </dev/tty || true
+            echo ""
+        fi
     fi
 }
 
