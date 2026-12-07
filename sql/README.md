@@ -9,7 +9,7 @@ required. Everything here is safe to run repeatedly: it creates its own
 
 | File               | What it does |
 |--------------------|--------------|
-| `demo_schema.sql`  | Creates the `pgindexai_demo` database, **7 tables** (≈ 782k rows — including the GIN/GIST candidates `events` and `bookings`) and **23 indexes**, and enables `pg_stat_statements` + `pgstattuple`. |
+| `demo_schema.sql`  | Creates the `pgindexai_demo` database, **7 tables** (≈ 782k rows — including the GIN/GIST candidates `events` and `bookings`) and **25 indexes** (26 after the workload adds one), and enables `pg_stat_statements` + `pgstattuple`. |
 | `demo_workload.sql`| **9 phases** of realistic queries + heavy DML that put the 3 detectors in a position to find something, including a **GIN/GIST workload** (jsonb containment, array overlap, range containment). |
 | `rerun_demo.sh`    | **Reset + replay** after a previous install: drops `pgindexai_demo`, rebuilds it and replays the workload in one command (see [Resetting the demo](#resetting-the-demo-start-over)). |
 | `pgindexai.test.yaml` | Ready-to-use test config (peer-auth `postgres` user, lowered thresholds, no log file). |
@@ -95,7 +95,9 @@ This:
   (customers, products, orders, order_items, users) **plus the GIN/GIST
   candidates** `events` (jsonb `payload` + `text[]` `tags`) and `bookings`
   (int4range `period`), the latter two **without any index** on those columns,
-- creates **23 indexes** (several intentionally left unused),
+- creates **25 indexes** (15 explicit, plus the 7 primary keys and
+  3 unique constraints that PostgreSQL also tracks as indexes) —
+  several intentionally left unused,
 - runs `ANALYZE` and prints a summary.
 
 Expected summary (tail of the output):
@@ -112,7 +114,7 @@ NOTICE:    bookings: 20000 rows
 NOTICE:  === Index ===
 NOTICE:    customers_email_key: 680 kB
 NOTICE:    idx_products_stock: 88 kB
-…  (23 indexes total)
+…  (25 indexes total)
 ```
 
 ## Step 2 — Run the workload

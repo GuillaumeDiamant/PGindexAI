@@ -685,9 +685,9 @@ pgindexai run --dry-run -c sql/pgindexai.test.yaml
 ```
 
 The demo creates:
-- **5 tables**: `customers` (10k), `products` (5k), `orders` (200k), `order_items` (500k), `users` (2k)
-- **23 indexes**, some intentionally unused
-- **8 phases** of workload, including repeated SARGable patterns and realistic fragmentation
+- **7 tables**: `customers` (10k), `products` (5k), `orders` (200k), `order_items` (500k), `users` (2k), `events` (30k), `bookings` (20k)
+- **25 indexes** (26 after the workload), some intentionally unused
+- **9 phases** of workload, including repeated SARGable patterns and realistic fragmentation
 
 ## 🔍 Analysis cycle
 
@@ -739,7 +739,7 @@ pgindexai/
 │   ├── pgindexai.service    # systemd unit (reference)
 │   └── laya.service         # Laya server unit (reference; deployed by install.sh)
 ├── sql/
-│   ├── demo_schema.sql     # Demo schema (5 tables, 23 indexes)
+│   ├── demo_schema.sql     # Demo schema (7 tables, 25 indexes)
 │   └── demo_workload.sql   # Test workload (8 phases)
 ├── .github/
 │   └── workflows/

@@ -10,7 +10,7 @@
 #   1. disconnect the sessions attached to pgindexai_demo (else DROP is blocked);
 #   2. drop the database;
 #   3. rebuild it from scratch — demo_schema.sql (7 tables, ≈ 782k rows,
-#      23 indexes, pg_stat_statements + pgstattuple);
+#      25 indexes, pg_stat_statements + pgstattuple);
 #   4. replay the 9-phase workload — demo_workload.sql (a few minutes).
 #
 # Screen/log split, mirroring demo_psql in install.sh:
@@ -456,7 +456,7 @@ info "Dropping $DEMO_DB…"
 run_sql postgres "DROP DATABASE IF EXISTS $DEMO_DB;"
 
 # ── 3. Rebuild: schema + data (creates the database, extensions, tables) ──
-info "Rebuilding the demo database — demo_schema.sql (7 tables, ≈ 782k rows, 23 indexes)…"
+info "Rebuilding the demo database — demo_schema.sql (7 tables, ≈ 782k rows, 25 indexes)…"
 if run_sql_file schema postgres "$SCHEMA_SQL"; then
     info "Demo schema rebuilt"
 else
