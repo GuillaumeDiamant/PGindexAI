@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-07
+
 ### Added
 
 - `sql/rerun_demo.sh` now behaves like the install demo: the screen shows
@@ -16,6 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   written to `rerun_demo.log` next to the script. The ETA is re-anchored on
   this machine's measured pace at every `[N/M]` phase marker (same reference
   table as the install).
+
+### Fixed
+
+- Demo docs: the index count said 23, the actual is 25 (15 explicit +
+  7 primary keys + 3 unique constraints; 26 after the workload adds its
+  filtered index), and the table count said 5, the actual is 7 (the
+  `events`/`bookings` GIN/GIST candidates were never folded into the
+  docs) — corrected in `sql/README.md`, `README.md` and the
+  `sql/rerun_demo.sh` narration. Workload phase count 8 → 9 in README.
 
 ## [0.4.3] - 2026-12-07
 
