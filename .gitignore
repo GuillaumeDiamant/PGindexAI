@@ -15,3 +15,5 @@ Thumbs.db
 
 # Installer artifact (full raw psql output of the demo install)
 demo_install.log
+# Demo reset artifact (full raw psql output of sql/rerun_demo.sh)
+rerun_demo.log

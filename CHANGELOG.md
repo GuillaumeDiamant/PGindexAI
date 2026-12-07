@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `sql/rerun_demo.sh` now behaves like the install demo: the screen shows
+  only the per-step NOTICE/WARNING/ERROR lines (plus a `|/-\` spinner with a
+  `{ elapsed / ≈ETA }` badge while psql is silent — in a terminal only),
+  while the full raw psql output, per-section timings and a run summary are
+  written to `rerun_demo.log` next to the script. The ETA is re-anchored on
+  this machine's measured pace at every `[N/M]` phase marker (same reference
+  table as the install).
+
 ## [0.4.3] - 2026-12-07
 
 ### Refactored
