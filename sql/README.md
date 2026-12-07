@@ -443,7 +443,11 @@ Because `pg_stat_statements` starts from zero again, a
 `pgindexai run --dry-run -c sql/pgindexai.test.yaml` right after reproduces
 the fresh-install proposals. It talks to PostgreSQL as the superuser with the
 same modes as `install.sh` — `PGPASSWORD`, `sudo -u postgres`, or direct
-`psql -U postgres` — and picks the first one that works.
+`psql -U postgres` — and picks the first one that works. Like the install,
+it splits screen and log: the screen shows only the per-step NOTICE lines
+(plus a `{ elapsed / ≈ETA }` spinner while psql is silent — in a terminal
+only), and the full raw psql output, per-section timings and a run summary
+land in `rerun_demo.log` next to the script.
 
 The manual equivalent, if you prefer:
 
