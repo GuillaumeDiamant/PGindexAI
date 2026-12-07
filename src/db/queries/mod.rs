@@ -1,8 +1,22 @@
+//! SQL queries and index-analysis detectors, split by concern.
+//!
+//! - [`shared`] — helpers shared between detectors,
+//! - [`index_state`] — existence / validity checks and invalid-index cleanup,
+//!
+//! The public API is unchanged: extracted modules are re-exported here,
+//! so the `crate::db::queries::X` paths keep working exactly as before.
+
+pub mod index_state;
+pub mod shared;
+
 use deadpool_postgres::Pool;
+pub use index_state::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tokio_postgres::types::{ToSql, Type};
 use tracing::{debug, warn};
+
+use shared::extension_schema;
 
 // ─────────────────────────────────────────────
 // Analysis result types
@@ -520,55 +534,6 @@ pub fn legacy_frag_score(dead_ratio: f64, mod_ratio: f64, idx_scan: i64, relpage
         score += 0.2;
     }
     score
-}
-
-/// CWE-426 (Untrusted Search Path) guard — resolve the schema an extension
-/// is ACTUALLY installed in, from `pg_extension` + `pg_namespace`.
-///
-/// Both are `pg_catalog` tables: `pg_catalog` is always searched first,
-/// regardless of the session `search_path`, so this lookup cannot itself be
-/// shadowed. The returned name is validated with `naming::is_simple_identifier`
-/// before it may be interpolated into SQL (a catalog name is normally
-/// simple, but an exotic quoted name must never be inlined).
-///
-/// Used to fully qualify references to extension objects (functions and
-/// views). An UNQUALIFIED reference (e.g. `pgstatindex(...)` or
-/// `FROM pg_stat_statements`) is resolved via the session `search_path` —
-/// `"$user", public` for the daemon role — so a role with CREATE privilege
-/// on the database could shadow it with its own object in a schema placed
-/// BEFORE `public` (the default vector: a schema named after the daemon
-/// role), and that object would then be executed / trusted with the daemon's
-/// own privileges. Qualifying against the actual installation schema removes
-/// the shadowing vector entirely, whatever the session `search_path` is.
-///
-/// Returns `None` when the extension is not installed in this database.
-pub async fn extension_schema(
-    client: &deadpool_postgres::Object,
-    extname: &str,
-) -> Result<Option<String>, Box<dyn std::error::Error + Sync + Send>> {
-    let row = client
-        .query_opt(
-            "SELECT n.nspname \
-             FROM pg_catalog.pg_extension e \
-             JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
-             WHERE e.extname = $1",
-            &[&extname],
-        )
-        .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let nspname: String = row.get("nspname");
-    if !crate::naming::is_simple_identifier(&nspname) {
-        return Err(Box::new(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "extension '{extname}': schema name '{nspname}' is not a simple \
-                 identifier — refusing to qualify a reference with it"
-            ),
-        )));
-    }
-    Ok(Some(nspname))
 }
 
 /// Fetch the fragmented B-tree indexes
@@ -1167,89 +1132,6 @@ pub async fn get_table_cardinality(
             relpages: 0,
         }),
     }
-}
-
-/// Check whether an index already exists (multi-schema)
-pub async fn index_exists(
-    pool: &Pool,
-    schemaname: &str,
-    index_name: &str,
-) -> Result<bool, Box<dyn std::error::Error + Sync + Send>> {
-    let client = pool.get().await?;
-    let row = client
-        .query_opt(
-            "SELECT 1 FROM pg_indexes WHERE schemaname = $1 AND indexname = $2",
-            &[&schemaname, &index_name],
-        )
-        .await?;
-    Ok(row.is_some())
-}
-
-/// Check that an index EXISTS and is VALID (indisvalid).
-/// After an interrupted CREATE/REINDEX CONCURRENTLY, the index may exist
-/// as INVALID — it must not be considered operational.
-pub async fn index_valid(
-    pool: &Pool,
-    schemaname: &str,
-    index_name: &str,
-) -> Result<bool, Box<dyn std::error::Error + Sync + Send>> {
-    let client = pool.get().await?;
-    let row = client
-        .query_opt(
-            r#"
-            SELECT i.indisvalid
-            FROM pg_index i
-            JOIN pg_class c ON c.oid = i.indexrelid
-            JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'i'
-            "#,
-            &[&schemaname, &index_name],
-        )
-        .await?;
-    Ok(row.map(|r| r.get::<_, bool>(0)).unwrap_or(false))
-}
-
-/// Drop the INVALID indexes (indisvalid = false) bearing this name —
-/// leftovers of an interrupted CREATE/REINDEX CONCURRENTLY.
-/// Returns the number of indexes dropped.
-pub async fn cleanup_invalid_indexes(
-    pool: &Pool,
-    schemaname: &str,
-    index_name: &str,
-) -> Result<u64, Box<dyn std::error::Error + Sync + Send>> {
-    let client = pool.get().await?;
-    let rows = client
-        .query(
-            r#"
-            SELECT i.indexrelid
-            FROM pg_index i
-            JOIN pg_class c ON c.oid = i.indexrelid
-            JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'i'
-              AND NOT i.indisvalid
-            "#,
-            &[&schemaname, &index_name],
-        )
-        .await?;
-
-    let mut dropped = 0u64;
-    for row in &rows {
-        // CWE-704: `indexrelid` is an OID (`u32` in tokio-postgres). Reading
-        // it as `i32` panics `Row::get` (type mismatch) the moment an invalid
-        // index exists — which is exactly when this cleanup runs (a failed or
-        // timed-out CREATE/REINDEX CONCURRENTLY), taking the daemon down and
-        // leaving the invalid index behind.
-        let oid: u32 = row.get(0);
-        // pg_drop_index: the internal function of DROP INDEX (works on invalid indexes)
-        if client
-            .execute("SELECT pg_catalog.pg_drop_index($1)", &[&oid])
-            .await?
-            > 0
-        {
-            dropped += 1;
-        }
-    }
-    Ok(dropped)
 }
 
 // ─────────────────────────────────────────────
@@ -1865,15 +1747,8 @@ fn truncate_query(query: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::testutil::test_db;
     use super::*;
-
-    /// Database targeted by the live tests below: overridable via
-    /// `PGINDEXAI_TEST_DB` so CI or any machine can point at another
-    /// database without a source edit; falls back to the demo database
-    /// created by `install.sh`.
-    fn test_db() -> String {
-        std::env::var("PGINDEXAI_TEST_DB").unwrap_or_else(|_| "pgindexai_demo".to_string())
-    }
 
     /// Test resolver: every unqualified name resolves to `public`. This
     /// preserves the pre-fix behavior for the parsing-focused tests below
@@ -3797,72 +3672,15 @@ mod tests {
         assert_eq!(null_predicate_plan("IS NULL", f64::NAN), None);
         assert_eq!(null_predicate_plan("IS NOT NULL", f64::NAN), None);
     }
+}
 
-    #[test]
-    fn test_extension_schema_resolution_cwe426() {
-        // CWE-426 regression: extension_schema() must report the schema an
-        // extension is ACTUALLY installed in (read from pg_extension, a
-        // catalog immune to search_path shadowing) — and None for an absent
-        // extension (never a guessed / defaulted schema).
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let pool = rt.block_on(async {
-            let mut c = deadpool_postgres::Config::new();
-            c.host = Some("/var/run/postgresql".to_string());
-            c.port = Some(5432);
-            c.user = Some("postgres".to_string());
-            c.dbname = Some(test_db());
-            c.create_pool(
-                Some(deadpool_postgres::Runtime::Tokio1),
-                tokio_postgres::NoTls,
-            )
-            .ok()
-        });
-        let Some(pool) = pool else {
-            eprintln!("SKIP test_extension_schema_resolution_cwe426: no local PostgreSQL");
-            return;
-        };
-        // create_pool() is lazy (no I/O): probe and skip cleanly instead of
-        // panicking (CI runners have no PostgreSQL).
-        if rt.block_on(pool.get()).is_err() {
-            eprintln!("SKIP test_extension_schema_resolution_cwe426: PostgreSQL not reachable");
-            return;
-        }
-
-        rt.block_on(async {
-            let client = pool.get().await?;
-
-            // Absent extension → None (the CWE-426 invariant: the resolver
-            // must never fall back to a guessed schema such as `public`).
-            let absent = extension_schema(&client, "pgindexai_absent_probe").await?;
-            assert_eq!(absent, None, "absent extension must resolve to None");
-
-            // Every installed extension must resolve to its EXACT catalog
-            // schema (cross-checked row by row against pg_extension).
-            let installed: Vec<(String, String)> = client
-                .query(
-                    "SELECT e.extname, n.nspname \
-                     FROM pg_catalog.pg_extension e \
-                     JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace",
-                    &[],
-                )
-                .await?
-                .into_iter()
-                .map(|r| (r.get(0), r.get(1)))
-                .collect();
-            assert!(
-                !installed.is_empty(),
-                "expected at least one installed extension (plpgsql)"
-            );
-            for (ext, nspname) in &installed {
-                let resolved = extension_schema(&client, ext).await?;
-                assert_eq!(
-                    resolved.as_deref(),
-                    Some(nspname.as_str()),
-                    "extension '{ext}' must resolve to its catalog schema '{nspname}'"
-                );
-            }
-            Ok::<_, Box<dyn std::error::Error + Sync + Send>>(())
-        })
-        .expect("extension_schema resolution failed");
+#[cfg(test)]
+mod testutil {
+    /// Database targeted by the live tests below: overridable via
+    /// `PGINDEXAI_TEST_DB` so CI or any machine can point at another
+    /// database without a source edit; falls back to the demo database
+    /// created by `install.sh`.
+    pub fn test_db() -> String {
+        std::env::var("PGINDEXAI_TEST_DB").unwrap_or_else(|_| "pgindexai_demo".to_string())
     }
 }
