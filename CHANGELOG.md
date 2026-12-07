@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-07
+
+### Refactored
+
+- **Code structure**: split `src/db/queries.rs` (3868 lines) into a
+  per-detector module tree under `src/db/queries/` — `shared` (the
+  CWE-426 search-path guard), `index_state` (existence / validity /
+  invalid-index cleanup), `unused` (unused-index detection and
+  per-index observation windows), `fragmentation` (B-tree bloat
+  scoring) and `sargable` (missing-index detection). The `mod.rs`
+  facade re-exports the detector modules, so the
+  `crate::db::queries::X` API is unchanged; every SQL statement is
+  verbatim from the original file. Pure refactor: behavior is
+  identical.
+
 ## [0.4.2] - 2026-12-06
 
 ### Added
