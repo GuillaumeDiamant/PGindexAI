@@ -24,6 +24,9 @@
 #     explicit confirmation
 #   - --purge refuses to act if the 'pgindexai' role owns objects in
 #     other databases (DROP ROLE would otherwise fail, partially)
+#   - before dropping the role, --purge revokes its residual privileges
+#     (CONNECT, schema grants, table grants, shared role memberships) in
+#     every database, so DROP ROLE cannot fail on those
 # ============================================================================
 set -euo pipefail
 
@@ -275,6 +278,61 @@ remove_pg_objects() {
         return 1
     fi
 
+    # Residual privileges: DROP ROLE refuses to run while the role still
+    # holds privileges granted to it (CONNECT on a database, USAGE/CREATE
+    # on a schema, SELECT/INSERT/... on a table), and the ownership guard
+    # above does not catch those. We revoke them all, in every database,
+    # BEFORE the drop — each REVOKE is a silent no-op when the privilege
+    # is not present, and the whole block is skipped when the role no
+    # longer exists (e.g. re-run after a failed purge).
+    if [[ -n "$(pg_show "SELECT oid FROM pg_authid WHERE rolname = 'pgindexai'")" ]]; then
+        local db
+        for db in $(pg_show "SELECT datname FROM pg_database WHERE datallowconn ORDER BY 1"); do
+            run sudo -u "$POSTGRES_USER" psql -qc "REVOKE CONNECT ON DATABASE \"${db}\" FROM pgindexai"
+            run sudo -u "$POSTGRES_USER" psql -d "$db" -qc "
+                DO \$\$
+                DECLARE
+                    rel record;
+                    sch record;
+                BEGIN
+                    FOR rel IN
+                        SELECT n.nspname AS ns, c.relname AS name, c.relkind AS kind
+                        FROM pg_class c
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE c.relacl IS NOT NULL
+                          AND c.relacl::text LIKE '%pgindexai=%'
+                          AND c.relkind IN ('r', 'S', 'v', 'm')
+                          AND n.nspname !~ '^pg_'
+                          AND n.nspname <> 'information_schema'
+                    LOOP
+                        IF rel.kind = 'S' THEN
+                            EXECUTE format('REVOKE ALL ON SEQUENCE %I.%I FROM pgindexai', rel.ns, rel.name);
+                        ELSE
+                            EXECUTE format('REVOKE ALL ON TABLE %I.%I FROM pgindexai', rel.ns, rel.name);
+                        END IF;
+                    END LOOP;
+                    FOR sch IN
+                        SELECT nspname AS ns
+                        FROM pg_namespace
+                        WHERE nspacl IS NOT NULL
+                          AND nspacl::text LIKE '%pgindexai=%'
+                          AND nspname !~ '^pg_'
+                          AND nspname <> 'information_schema'
+                    LOOP
+                        EXECUTE format('REVOKE ALL ON SCHEMA %I FROM pgindexai', sch.ns);
+                    END LOOP;
+                END
+                \$\$;"
+        done
+        # Shared role memberships (pg_read_all_stats / pg_stat_scan_tables):
+        # DROP ROLE would clean them up silently, but revoke them explicitly.
+        if [[ -n "$(pg_show "SELECT 1 FROM pg_auth_members am JOIN pg_roles r ON r.oid = am.roleid WHERE am.member = (SELECT oid FROM pg_authid WHERE rolname = 'pgindexai') AND r.rolname IN ('pg_read_all_stats', 'pg_stat_scan_tables')")" ]]; then
+            run sudo -u "$POSTGRES_USER" psql -qc "REVOKE pg_read_all_stats, pg_stat_scan_tables FROM pgindexai"
+            info "Shared role memberships revoked"
+        fi
+        info "Residual privileges revoked in all databases (if any)"
+    fi
+
     # Order: database first (holds the tables/indexes), then the role.
     # Explicit failure (no silent abort mid-purge: DROP ROLE
     # partially applied would be an inconsistent state).
@@ -283,7 +341,9 @@ remove_pg_objects() {
         return 1
     fi
     if ! run sudo -u "$POSTGRES_USER" psql -qc "DROP ROLE IF EXISTS pgindexai"; then
-        error "DROP ROLE failed (residual privileges?) — see the error above."
+        error "DROP ROLE failed — see the PostgreSQL error above for the exact objects."
+        error "If the role still owns objects: REASSIGN OWNED BY pgindexai TO postgres"
+        error "inside the concerned database, then re-run with --purge."
         return 1
     fi
     info "Database and role removed"
