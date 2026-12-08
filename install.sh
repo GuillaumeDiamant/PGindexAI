@@ -2347,6 +2347,24 @@ laya_install_official() {
         return 1
     fi
 
+    # ── Pre-flight TLS probe ───────────────────────────────────────────────
+    # A system clock that is BEHIND (restored/reset VM, NTP off) makes every
+    # TLS verification fail with "certificate is not yet valid" — the 78 MB
+    # download would only reveal it after a partial transfer, and the ~807 MB
+    # model download would fail the same way. Probe once, hint precisely.
+    local probe_err
+    if ! probe_err="$(curl -fsS -o /dev/null --max-time 10 https://github.com/ 2>&1)"; then
+        if grep -qi "not yet valid" <<<"$probe_err"; then
+            error "The system clock appears to be BEHIND (now: $(date -u '+%Y-%m-%d %H:%M:%S UTC'))."
+            error "Enable NTP or set the time, then re-run the installer:"
+            error "    sudo timedatectl set-ntp true    # or: sudo timedatectl set-time \"YYYY-MM-DD HH:MM:SS\""
+        else
+            error "Cannot reach https://github.com/ — check the network connection:"
+            error "    ${probe_err}"
+        fi
+        return 1
+    fi
+
     # Create the model dir AND every subdirectory the files need (encoder/,
     # tokenizer/): curl refuses to write a file whose parent directory does
     # not exist (curl error 23 — "Failure writing output to destination").
