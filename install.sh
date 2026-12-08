@@ -36,6 +36,12 @@
 #                   'sudo -u postgres' (peer). Prefer the PG_PASSWORD env var
 #                   (not visible in ps / shell history). PGHOST / PGPORT select
 #                   a TCP endpoint.
+#   --rebuild-demo   Reset the demo database AFTER a full install: drop
+#                   'pgindexai_demo' (terminating its sessions first), rebuild
+#                   it (schema + workload) and re-apply the daemon's full
+#                   permissions (GRANTs + ownership → 'pgindexai'). Short
+#                   path: no Laya, no TLS, no systemd, no build — the daemon
+#                   is already installed and reconnects on its own.
 #   --test           Run the full test suite (cargo test --all-targets) BEFORE
 #                    installing; a failing test aborts the installation.
 #   --dry-run        Show the actions without applying them.
@@ -112,6 +118,7 @@ trap '_sudo_warmer_stop; exit 143' TERM
 DRY_RUN=false
 RUN_TESTS=false       # --test: run the full test suite before installing
 INSTALL_DEMO=true     # --demo (default) / --no-demo: demo DB or a pre-existing one
+REBUILD_DEMO=false    # --rebuild-demo: short path — reset + rebuild the demo DB (post-install)
 TARGET_DB="pgindexai_demo"  # database the daemon manages (validated identifier)
 DB_CHOSEN=false       # true once the user explicitly fixed the target DB
 POSTGRES_USER="${POSTGRES_USER:-postgres}"
@@ -331,16 +338,29 @@ while [[ $# -gt 0 ]]; do
             fi
             PG_PASSWORD="${1#--pg-password=}"
             ;;
+        --rebuild-demo) REBUILD_DEMO=true ;;
         --test) RUN_TESTS=true ;;
         --dry-run) DRY_RUN=true ;;
         -h|--help)
-            sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,/^#   -h, --help/p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *) warn "Unknown argument: $1 (ignored)" ;;
     esac
     shift
 done
+
+# --rebuild-demo resets the DEMO database: pin the target to pgindexai_demo
+# and force demo mode (the database is recreated, not pre-existing). --db NAME
+# is a conflict — the reset path must never be able to drop a user database.
+if $REBUILD_DEMO; then
+    if $DB_CHOSEN; then
+        error "--rebuild-demo resets the demo database — it cannot be combined with --db NAME."
+        exit 1
+    fi
+    TARGET_DB="pgindexai_demo"
+    INSTALL_DEMO=true
+fi
 
 # run CMD [ARGS...] — no eval: each argument is passed as-is
 run() {
@@ -2586,6 +2606,75 @@ setup_demo() {
 }
 
 # ─────────────────────────────────────────────
+# --rebuild-demo: reset + rebuild the demo database (short path)
+# ─────────────────────────────────────────────
+# Runs AFTER a full install: it reuses the install demo code path (demo_psql
+# spinner + screen/log split, ensure_target_db) and ends by re-applying the
+# daemon's FULL permissions via setup_role (idempotent) — the piece the
+# standalone rerun_demo.sh used to miss. A DROP/CREATE destroys the
+# per-database GRANTs, so the daemon lost (a) CREATE on SCHEMA public — its
+# DDL right, the one PG15 no longer gives to everyone, and (b) table/index
+# ownership — leaving it unable to CREATE/DROP/REINDEX (SQLSTATE 42501,
+# 'permission denied for schema public').
+rebuild_demo() {
+    # Hard gate: the daemon role must exist (created by the full install —
+    # setup_role). Without it the ownership transfer below has nowhere to
+    # point — fail fast with a clear message instead of a half-done reset.
+    if [[ -z "$(pg_show "SELECT 1 FROM pg_roles WHERE rolname = 'pgindexai'")" ]]; then
+        error "The 'pgindexai' role does not exist — --rebuild-demo expects a previous full install."
+        error "Run './install.sh' first, then './install.sh --rebuild-demo'."
+        exit 1
+    fi
+    step "Resetting the demo database '$TARGET_DB'..."
+    if [[ -z "$PG_PASSWORD" ]]; then
+        sudo_note "dropping the database needs superuser rights — 'sudo -u $POSTGRES_USER psql' (peer auth)"
+    fi
+    if [[ -n "$(pg_show "SELECT 1 FROM pg_database WHERE datname = '$TARGET_DB'")" ]]; then
+        # Terminate the sessions attached to the database (else the DROP is
+        # blocked) — the daemon loses its connection here and reconnects on
+        # its own once the database is back (it retries every cycle).
+        pg_psql -qc "SELECT pg_terminate_backend(pid)
+            FROM pg_stat_activity
+            WHERE datname = '$TARGET_DB' AND pid <> pg_backend_pid();" \
+            >/dev/null 2>&1 || true
+        run pg_psql -qc "DROP DATABASE $TARGET_DB"
+    else
+        info "Database '$TARGET_DB' absent — nothing to drop"
+    fi
+    ensure_target_db   # demo mode: (re)creates '$TARGET_DB'
+    setup_demo         # schema + workload (spinner, screen/log split, digests)
+    # Strict gate: a reset that did not load the schema is a broken state —
+    # setup_demo only WARNS on failure, so verify the result here. Query
+    # '$TARGET_DB' explicitly (pg_show connects to the default database,
+    # where 'customers' does not exist) — and keep the SQL LAST: psql's -c
+    # takes its next argument as the command, so '-tAc -d DB "SQL"' would
+    # feed '-d' to the query engine.
+    if [[ -z "$(pg_psql -d "$TARGET_DB" -tA -c "SELECT 1 FROM information_schema.tables WHERE table_name = 'customers'" 2>/dev/null || true)" ]]; then
+        error "Demo schema did not load (the 'customers' table is missing) — see $DEMO_LOG"
+        exit 1
+    fi
+    # Re-apply the daemon's FULL permissions to the (re)created database.
+    # setup_role is idempotent and covers everything the DROP destroyed —
+    # per-database GRANTs do not survive a DROP/CREATE:
+    #   - GRANT CREATE ON SCHEMA public  → the daemon's DDL right. This is the
+    #     piece a bare ownership transfer MISSES: since PG15, 'public' no
+    #     longer grants CREATE to everyone, so even owning every table is not
+    #     enough to CREATE/DROP INDEX (→ 'permission denied for schema public',
+    #     SQLSTATE 42501) until this grant is re-applied.
+    #   - GRANT CONNECT, pg_stat_scan_tables, pg_read_all_stats
+    #   - the pgindexai.known_indexes observation table (+ its DML grants)
+    #   - table + index ownership transfer (demo mode — INSTALL_DEMO is true)
+    setup_role
+    echo ""
+    echo "============================================"
+    echo "  Demo rebuilt: $TARGET_DB (permissions + ownership → pgindexai)"
+    echo "============================================"
+    echo ""
+    info "The daemon can CREATE/DROP/REINDEX again — check: journalctl -u $SERVICE_NAME -n 30"
+    echo "  Demo log : $DEMO_LOG"
+}
+
+# ─────────────────────────────────────────────
 # Final verification
 # ─────────────────────────────────────────────
 verify() {
@@ -2638,6 +2727,23 @@ verify() {
 # Main
 # ─────────────────────────────────────────────
 main() {
+    # --rebuild-demo: short path AFTER a full install — reset the demo
+    # database (drop + rebuild + ownership) and stop. No Laya, no TLS, no
+    # systemd, no build: the daemon is already installed and reconnects on
+    # its own once the database is back.
+    if $REBUILD_DEMO; then
+        echo ""
+        echo "============================================"
+        echo "  PGindexAI demo reset (rebuild)"
+        echo "============================================"
+        echo ""
+        check_sudo
+        check_postgres
+        echo ""
+        rebuild_demo
+        echo ""
+        return 0
+    fi
     echo ""
     echo "============================================"
     echo "  PGindexAI Installer (secure)"
