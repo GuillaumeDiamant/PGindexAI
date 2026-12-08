@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `install.sh --rebuild-demo` — a short path that resets the demo database
+  after a full install: drops `pgindexai_demo` (terminating its sessions
+  first), rebuilds it (schema + workload) and re-applies the daemon's full
+  permissions (`setup_role`: `GRANT CREATE ON SCHEMA public`, `CONNECT`,
+  `pg_stat_scan_tables`, `pg_read_all_stats`, the `pgindexai.known_indexes`
+  table, and the ownership transfer) — the daemon can CREATE/DROP/REINDEX
+  immediately after a reset. Reuses the install demo code path (spinner,
+  screen/log split); no Laya, TLS, systemd or build steps.
+
+### Changed
+
+- `sql/rerun_demo.sh` is now a thin compatibility wrapper around
+  `install.sh --rebuild-demo` — one code path for the demo reset instead of
+  a mirrored copy of the psql plumbing. The reset log now lands in
+  `demo_install.log` (next to `install.sh`) instead of `rerun_demo.log`.
+
+### Fixed
+
+- Demo reset no longer breaks the daemon's DDL rights: a `DROP DATABASE`
+  destroys the per-database GRANTs, and the previous standalone
+  `sql/rerun_demo.sh` did not re-apply them. Since PostgreSQL 15 the
+  `public` schema no longer grants `CREATE` to everyone, so the daemon lost
+  both its `CREATE ON SCHEMA public` right AND table/index ownership — it
+  could no longer `CREATE INDEX` (`permission denied for schema public`,
+  SQLSTATE 42501). The consolidated `--rebuild-demo` path re-applies the
+  daemon's full permissions (`setup_role`, idempotent) after every reset.
+
 ## [0.4.4] - 2026-12-07
 
 ### Added

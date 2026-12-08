@@ -11,7 +11,7 @@ required. Everything here is safe to run repeatedly: it creates its own
 |--------------------|--------------|
 | `demo_schema.sql`  | Creates the `pgindexai_demo` database, **7 tables** (≈ 782k rows — including the GIN/GIST candidates `events` and `bookings`) and **25 indexes** (26 after the workload adds one), and enables `pg_stat_statements` + `pgstattuple`. |
 | `demo_workload.sql`| **9 phases** of realistic queries + heavy DML that put the 3 detectors in a position to find something, including a **GIN/GIST workload** (jsonb containment, array overlap, range containment). |
-| `rerun_demo.sh`    | **Reset + replay** after a previous install: drops `pgindexai_demo`, rebuilds it and replays the workload in one command (see [Resetting the demo](#resetting-the-demo-start-over)). |
+| `rerun_demo.sh`    | **Reset + replay** after a previous install: drops `pgindexai_demo`, rebuilds it and replays the workload in one command — a thin wrapper for `install.sh --rebuild-demo` (see [Resetting the demo](#resetting-the-demo-start-over)). |
 | `pgindexai.test.yaml` | Ready-to-use test config (peer-auth `postgres` user, lowered thresholds, no log file). |
 
 ## What the demo lets you verify
@@ -76,8 +76,9 @@ timing-dependent and may legitimately not fire right after a fresh load — see
 [Triggering the fragmentation detector](#triggering-the-fragmentation-detector).)
 In all cases you have **not** modified the database.
 
-> Already installed? `sql/rerun_demo.sh` drops the demo database, rebuilds it
-> and replays the workload in one go —
+> Already installed? `./install.sh --rebuild-demo` (or its wrapper
+> `sql/rerun_demo.sh`) drops the demo database, rebuilds it and replays the
+> workload in one go —
 > [Resetting the demo](#resetting-the-demo-start-over).
 
 ---
@@ -435,13 +436,22 @@ that list — so the clean way to reset is to drop the database and reload.
 One command does the whole job (works from anywhere in the repo):
 
 ```bash
-sql/rerun_demo.sh
+./install.sh --rebuild-demo
 ```
+
+(`sql/rerun_demo.sh` is a thin wrapper around it — both do the same thing.)
 
 It disconnects the sessions attached to `pgindexai_demo` (else the DROP is
 blocked), drops the database, rebuilds it (`demo_schema.sql`) and replays the
-workload (`demo_workload.sql`), then prints a table/row/index summary.
-Because `pg_stat_statements` starts from zero again, a
+workload (`demo_workload.sql`) — the same demo path as the install, and then
+re-applies the daemon's full permissions (`setup_role`: `GRANT CREATE ON
+SCHEMA public`, `CONNECT`, `pg_stat_scan_tables`, `pg_read_all_stats`, the
+`pgindexai.known_indexes` table, and table/index ownership). This last step
+matters: a `DROP DATABASE` destroys the per-database GRANTs, and since
+PostgreSQL 15 the `public` schema no longer grants `CREATE` to everyone —
+without it the daemon can no longer CREATE/DROP/REINDEX (`permission denied
+for schema public`, SQLSTATE 42501). Because
+`pg_stat_statements` starts from zero again, a
 `pgindexai run --dry-run -c sql/pgindexai.test.yaml` right after reproduces
 the fresh-install proposals. It talks to PostgreSQL as the superuser with the
 same modes as `install.sh` — `PGPASSWORD`, `sudo -u postgres`, or direct
@@ -449,7 +459,7 @@ same modes as `install.sh` — `PGPASSWORD`, `sudo -u postgres`, or direct
 it splits screen and log: the screen shows only the per-step NOTICE lines
 (plus a `{ elapsed / ≈ETA }` spinner while psql is silent — in a terminal
 only), and the full raw psql output, per-section timings and a run summary
-land in `rerun_demo.log` next to the script.
+land in `demo_install.log` next to `install.sh`.
 
 The manual equivalent, if you prefer:
 
@@ -462,10 +472,39 @@ psql -U postgres -tAc "SELECT pg_terminate_backend(pid)
 psql -U postgres -c "DROP DATABASE pgindexai_demo;"
 psql -U postgres -v ON_ERROR_STOP=1 -f sql/demo_schema.sql
 psql -U postgres -d pgindexai_demo -v ON_ERROR_STOP=1 -f sql/demo_workload.sql
+
+# 3. Re-apply the daemon's permissions (the DROP destroyed the per-DB GRANTs)
+psql -U postgres -d pgindexai_demo -c "GRANT CREATE ON SCHEMA public TO pgindexai;
+     GRANT CONNECT ON DATABASE pgindexai_demo TO pgindexai;
+     GRANT pg_stat_scan_tables TO pgindexai; GRANT pg_read_all_stats TO pgindexai;"
+# …and re-transfer ownership of the tables/indexes to pgindexai (the flag
+# does this via a DO block; the short form for the demo schema is):
+psql -U postgres -d pgindexai_demo -c "
+DO \$\$
+DECLARE r RECORD;
+BEGIN
+  FOR r IN SELECT c.oid::regclass AS cls FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind IN ('r','v','m')
+      AND n.nspname NOT IN ('pg_catalog','information_schema','pg_toast') LOOP
+    EXECUTE format('ALTER TABLE %s OWNER TO pgindexai', r.cls);
+  END LOOP;
+  FOR r IN SELECT ic.oid::regclass AS cls FROM pg_class ic
+    JOIN pg_namespace n ON n.oid = ic.relnamespace
+    WHERE ic.relkind = 'i'
+      AND n.nspname NOT IN ('pg_catalog','information_schema','pg_toast') LOOP
+    EXECUTE format('ALTER INDEX %s OWNER TO pgindexai', r.cls);
+  END LOOP;
+END
+\$\$;
+"
 ```
 
 > Note: `DROP DATABASE` fails with `database … is being accessed by other
 > users` while any session is connected — step 1 clears that.
+> Step 3 is the easy one to forget: without `GRANT CREATE ON SCHEMA public`
+> AND table/index ownership, the daemon cannot CREATE/DROP INDEX (SQLSTATE
+> 42501). `--rebuild-demo` does all three steps for you — prefer it.
 
 ---
 
