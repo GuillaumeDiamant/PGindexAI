@@ -1569,29 +1569,30 @@ SERVICE
     run sudo systemctl daemon-reload
     run sudo systemctl enable "$LAYA_PROXY_SERVICE_NAME"
     run sudo systemctl restart "$LAYA_PROXY_SERVICE_NAME"
-    # The startup probe takes a moment (up to its 5 s timeout when Laya
-    # is not ready) — poll instead of assuming.
+    # The proxy does fail-closed startup work (backend owner check, startup
+    # probe, TLS material load) BEFORE it binds the listener — systemd's
+    # 'active' state (process started) does not mean 'listening' yet.
+    # Poll the real TLS channel: it is the readiness signal we need.
+    local up=false
     for _ in {1..15}; do
-        if sudo systemctl is-active --quiet "$LAYA_PROXY_SERVICE_NAME"; then
+        if proxy_channel_up; then
+            up=true
             break
         fi
         sleep 1
     done
-    if ! sudo systemctl is-active --quiet "$LAYA_PROXY_SERVICE_NAME"; then
-        error "laya-tls-proxy is not active — check: sudo journalctl -u $LAYA_PROXY_SERVICE_NAME -n 30"
-        error "(exit 2 = fake responder on :${LAYA_PORT}, exit 3 = Laya unreachable,"
-        error " exit 4 = TLS material, exit 5 = backend port held by an unexpected UID)"
-        return 1
-    fi
-    # TLS channel end-to-end: the proxy must serve the pinned certificate
-    # and tunnel to Laya (/health is open on Laya).
-    if proxy_channel_up; then
-        info "TLS channel OK (https://127.0.0.1:${LAYA_PROXY_PORT}/health → 200, pinned certificate served)"
-    else
-        error "TLS channel check FAILED — the proxy is up but the pinned channel is not answering."
+    if ! $up; then
+        if sudo systemctl is-active --quiet "$LAYA_PROXY_SERVICE_NAME"; then
+            error "TLS channel check FAILED — the proxy is up but the pinned channel is not answering."
+        else
+            error "laya-tls-proxy is not active — check: sudo journalctl -u $LAYA_PROXY_SERVICE_NAME -n 30"
+            error "(exit 2 = fake responder on :${LAYA_PORT}, exit 3 = Laya unreachable,"
+            error " exit 4 = TLS material, exit 5 = backend port held by an unexpected UID)"
+        fi
         error "Check: sudo journalctl -u $LAYA_PROXY_SERVICE_NAME -n 30 && sudo journalctl -u ${LAYA_SERVICE_NAME} -n 30"
         return 1
     fi
+    info "TLS channel OK (https://127.0.0.1:${LAYA_PROXY_PORT}/health → 200, pinned certificate served)"
     return 0
 }
 
