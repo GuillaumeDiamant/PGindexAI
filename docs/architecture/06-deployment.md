@@ -105,6 +105,14 @@ is why the installer grants it.
 sudo -u postgres psql -d pgindexai_demo -c "GRANT pg_stat_scan_tables TO pgindexai;"
 sudo -u postgres psql -d pgindexai_demo -c "GRANT pg_read_all_stats TO pgindexai;"
 
+-- Per-database access (NOT cluster-wide — a `DROP DATABASE` destroys them;
+-- re-apply afterwards, or just run ./install.sh --rebuild-demo). The
+-- schema-CREATE grant is required on PostgreSQL 15+, where the public
+-- schema no longer grants CREATE to everyone (without it: `permission
+-- denied for schema public`, SQLSTATE 42501 — the daemon cannot DDL).
+sudo -u postgres psql -c "GRANT CONNECT ON DATABASE pgindexai_demo TO pgindexai;"
+sudo -u postgres psql -d pgindexai_demo -c "GRANT CREATE ON SCHEMA public TO pgindexai;"
+
 -- Verify (expect: t)
 psql -U pgindexai -d pgindexai_demo -tAc \
   "SELECT has_function_privilege('pgindexai', 'pgstatindex(regclass)', 'EXECUTE');"
@@ -507,8 +515,8 @@ Each DDL action type is controlled by a flag in the config:
 │                                                                         │
 │  ┌──────────────┐  ┌──────────────────┐  ┌──────────────────────────┐  │
 │  │  pgindexai_demo   │  │  pg_stat_        │  │  information_schema       │  │
-│  │  (5 tables)  │→ │  statements      │  │  + pg_stats + pg_am       │  │
-│  │  (23 indexes)│  │  (queries)       │  │  (column metadata)        │  │
+│  │  (7 tables)  │→ │  statements      │  │  + pg_stats + pg_am       │  │
+│  │  (25 indexes)│  │  (queries)       │  │  (column metadata)        │  │
 │  └──────────────┘  └──────────────────┘  └──────────────────────────┘  │
 │                                                                         │
 │  ┌─────────────────────────────────────────────────────────────────┐   │

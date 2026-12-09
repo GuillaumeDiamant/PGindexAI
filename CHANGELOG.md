@@ -35,6 +35,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   could no longer `CREATE INDEX` (`permission denied for schema public`,
   SQLSTATE 42501). The consolidated `--rebuild-demo` path re-applies the
   daemon's full permissions (`setup_role`, idempotent) after every reset.
+- Documentation: the manual PostgreSQL section of `README.md` was missing
+  the daemon's per-database GRANTs — notably `GRANT CREATE ON SCHEMA
+  public`, which PostgreSQL 15+ no longer grants to everyone (following it
+  would leave the daemon unable to `CREATE INDEX`, 42501); the stale demo
+  counts in `docs/architecture/` (5 tables / 23 indexes / 8 phases — the
+  demo is 7 / 25 / 9) corrected; the "test with the dedicated role" snippet
+  in `sql/README.md` aligned with the installer's least-privilege model
+  (the exact GRANTs + ownership, not `GRANT ALL` / `ALTER DATABASE OWNER`).
 
 ## [0.4.4] - 2026-12-07
 

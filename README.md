@@ -422,6 +422,12 @@ sudo -u postgres psql -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements;"
 # Dedicated role (recommended — the daemon should not run as the superuser),
 # without a password: peer auth via a pg_ident map
 sudo -u postgres psql -c "CREATE ROLE pgindexai LOGIN;"
+# Per-database access (issue AFTER the demo database exists — see the
+# 🧪 Demo quickstart). Required on PostgreSQL 15+, where the public schema
+# no longer grants CREATE to everyone — without it the daemon cannot
+# CREATE/DROP INDEX ('permission denied for schema public', SQLSTATE 42501).
+sudo -u postgres psql -c "GRANT CONNECT ON DATABASE pgindexai_demo TO pgindexai;"
+sudo -u postgres psql -d pgindexai_demo -c "GRANT CREATE ON SCHEMA public TO pgindexai;"
 # Least privilege for the physical bloat criterion (pgstattuple >= 1.5):
 # pgstatindex() needs the predefined pg_stat_scan_tables role — NOT superuser
 sudo -u postgres psql -d pgindexai_demo -c "GRANT pg_stat_scan_tables TO pgindexai;"
@@ -677,7 +683,7 @@ Quick start (analysis only, no DDL):
 # Load the demo schema (creates pgindexai_demo, data, pg_stat_statements)
 sudo -u postgres psql -v ON_ERROR_STOP=1 -f sql/demo_schema.sql
 
-# Run the workload (8 phases — a few minutes)
+# Run the workload (9 phases — a few minutes)
 sudo -u postgres psql -d pgindexai_demo -v ON_ERROR_STOP=1 -f sql/demo_workload.sql
 
 # Analyze and PRINT proposals only (no Laya call, no DDL)
@@ -740,7 +746,7 @@ pgindexai/
 │   └── laya.service         # Laya server unit (reference; deployed by install.sh)
 ├── sql/
 │   ├── demo_schema.sql     # Demo schema (7 tables, 25 indexes)
-│   └── demo_workload.sql   # Test workload (8 phases)
+│   └── demo_workload.sql   # Test workload (9 phases)
 ├── .github/
 │   └── workflows/
 │       └── ci.yml          # CI: fmt, clippy, test, shellcheck

@@ -358,8 +358,8 @@ pgindexai/
 │   ├── pgindexai.service          # systemd unit (reference)
 │   └── laya.service               # Laya unit (reference)
 ├── sql/
-│   ├── demo_schema.sql           # Demo schema (5 tables, 23 indexes)
-│   └── demo_workload.sql         # Test workload (8 phases)
+│   ├── demo_schema.sql           # Demo schema (7 tables, 25 indexes)
+│   └── demo_workload.sql         # Test workload (9 phases)
 ├── .github/
 │   └── workflows/
 │       └── ci.yml                # CI: fmt, clippy, test, shellcheck

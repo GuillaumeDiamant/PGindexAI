@@ -568,13 +568,13 @@ without these sections remains valid.
 ### `sql/demo_schema.sql`
 
 - Creates the `pgindexai_demo` database if it doesn't exist
-- 5 tables: `customers`, `products`, `orders`, `order_items`, `users`
-- 23 indexes: 15 explicit business indexes + 8 PK/UK constraints
+- 7 tables: `customers`, `products`, `orders`, `order_items`, `users`, `events`, `bookings`
+- 25 indexes: 15 explicit business indexes + 7 primary keys + 3 unique constraints (26 after the workload adds its filtered index)
 - `ANALYZE` on all tables
 
 ### `sql/demo_workload.sql`
 
-- 8 phases of realistic workload
+- 9 phases of realistic workload
 - Generates `pg_stat_statements` entries for the 3 detectors
 - Includes realistic fragmentation (DELETE + INSERT + UPDATE + VACUUM FULL)
 - Repetitive SARGable workload (17 000 queries via `EXECUTE … USING`)
