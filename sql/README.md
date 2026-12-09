@@ -526,12 +526,18 @@ for a fast, local, no-secret test:
 - disables the index-operation log file (no `/var/log` write needed).
 
 To test with the **dedicated `pgindexai` role** instead (closer to production),
-point `postgresql.user` at `pgindexai`, set its `password`, and make sure that
-role **owns** the demo objects (transfer ownership, as `install.sh` does):
+point `postgresql.user` at `pgindexai` (peer auth when local — no password;
+a password only for remote TCP) and give it the same least-privilege access
+`install.sh` does: `GRANT CREATE ON SCHEMA public` (required on PostgreSQL
+15+) **plus** ownership of the demo objects — without both, CREATE/DROP
+INDEX fails with `permission denied for schema public` (SQLSTATE 42501):
 
 ```sql
-ALTER DATABASE pgindexai_demo OWNER TO pgindexai;
-GRANT ALL ON SCHEMA public TO pgindexai;
+GRANT CONNECT ON DATABASE pgindexai_demo TO pgindexai;
+GRANT CREATE ON SCHEMA public TO pgindexai;
+-- …plus the ownership transfer of the demo tables/indexes (the DO block in
+-- install.sh) — the shortest way to apply the whole set is:
+--   ./install.sh --rebuild-demo
 ```
 
 <details>
