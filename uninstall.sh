@@ -196,6 +196,12 @@ stop_service() {
         run sudo systemctl reset-failed laya 2>/dev/null || true
         info "Laya service stopped, disabled, unit removed"
     fi
+    # GPU→CPU supervisor wrapper (installed by install.sh, used by the unit)
+    local laya_wrapper="/usr/local/bin/laya-gpu-fallback"
+    if [[ -f "$laya_wrapper" ]]; then
+        run sudo rm -f "$laya_wrapper"
+        info "Laya GPU fallback wrapper removed ($laya_wrapper)"
+    fi
     if command -v pgrep &>/dev/null && pgrep -x laya >/dev/null 2>&1; then
         warn "Laya process running — stopping..."
         run sudo pkill -x laya || true

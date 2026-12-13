@@ -10,7 +10,11 @@ After=network.target
 Type=simple
 User=$USER
 Group=$USER
-ExecStart=$LAYA_BIN --model $LAYA_MODEL --cpu --server --port 8080
+# laya-gpu-fallback (config/laya-gpu-fallback.sh): starts the GPU backend
+# the binary links (CUDA/Vulkan), verifies /health reports it within 90 s,
+# falls back to --cpu otherwise. With a CPU-only binary it is a thin
+# --cpu launcher — one unit, both worlds.
+ExecStart=/usr/local/bin/laya-gpu-fallback $LAYA_BIN $LAYA_MODEL 8080
 Restart=always
 RestartSec=5
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -23,10 +27,13 @@ Environment=HOME=$HOME
 # surfaces the state.
 EnvironmentFile=-/etc/laya/laya.env
 
-# Resources — CPU inference server (~850 MB of weights + runtime)
+# Resources — inference server (~850 MB of weights, VRAM or RAM depending
+# on the backend the wrapper selects)
 # CPUQuota=100% is the FALLBACK — install.sh writes a per-hardware drop-in
 # (laya.service.d/10-cpuquota.conf: clamp(nproc/2, 2, 8) × 100 %) that
-# overrides it. See laya_cpu_quota() in install.sh.
+# overrides it. See laya_cpu_quota() in install.sh. Still relevant on the
+# GPU path: it caps the CPU side (tokenizer, pre/post-processing) and the
+# CPU fallback.
 MemoryMax=4G
 CPUQuota=100%
 
@@ -36,7 +43,10 @@ ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=$LAYA_MODEL
 PrivateTmp=true
-PrivateDevices=true
+# PrivateDevices is intentionally NOT set: it would hide the GPU device
+# nodes (/dev/nvidia*, /dev/dri) from the service and make the GPU backend
+# unreachable. The wrapper still degrades to --cpu when no GPU backend is
+# usable, so the service never depends on the devices existing.
 RestrictSUIDSGID=true
 LockPersonality=true
 SystemCallArchitectures=native

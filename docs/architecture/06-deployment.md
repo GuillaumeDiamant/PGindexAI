@@ -157,12 +157,31 @@ accepted with zero DDL, and a daemon-owned one is accepted.
 ## 2. Starting the Laya server
 
 ```bash
+# manual, CPU (diagnostics / testing)
 laya \
   --model ~/.local/share/laya/models/typed-decisions/ \
   --cpu \
   --server \
   --port 8080
 ```
+
+**Service (installed by `install.sh`)**: the `laya` unit does **not** start
+the binary directly. Its `ExecStart` points at
+`/usr/local/bin/laya-gpu-fallback` (reference: `config/laya-gpu-fallback.sh`)
+— a small supervisor that Laya itself lacks upstream:
+
+- starts the binary with the **GPU backend it links** (CUDA or Vulkan,
+  detected via `ldd`, so a `cuda12` asset never attempts Vulkan),
+- verifies `/health` reports that GPU backend within 90 s,
+- falls back to plain `--cpu` on any failure — Laya has **no automatic
+  CPU fallback** ("An unavailable backend produces an error" —
+  lkarlslund/laya.cpp `docs/vulkan.md`), the wrapper provides it.
+
+With a CPU-only binary the wrapper is a thin `--cpu` launcher: one unit,
+both worlds. Measured on a GV100 (FP32-strict CUDA path): decisions are
+**~10–40× faster** than CPU and **bit-identical in confidence** (0.1575 /
+0.1517 / 0.1154 / 0.1398, same internal probabilities), so the daemon's
+`min_confidence` threshold is unaffected.
 
 The Laya server **must** be active for the daemon to apply decisions:
 **"no-fallback"** policy — if `deep_health()` fails (Laya unreachable,

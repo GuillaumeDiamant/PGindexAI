@@ -482,7 +482,11 @@ hf download convaiinnovations/laya-typed-decisions \
 > and model (neutral `~/.local/share/laya/` layout first, then the legacy
 > `~/.local/share/pgindexai/` and `~/.local/share/laya-sql/` layouts) and
 > deploys a hardened `laya.service` unit (see `config/laya.service` for the
-> reference template). The CPU ceiling adapts to the hardware: a drop-in
+> reference template). The service's `ExecStart` points at
+> `/usr/local/bin/laya-gpu-fallback` (reference: `config/laya-gpu-fallback.sh`):
+> it starts the binary with the GPU backend it links (CUDA or Vulkan) and
+> falls back to `--cpu` if the GPU health check fails — Laya has no
+> automatic CPU fallback upstream. The CPU ceiling adapts to the hardware: a drop-in
 > (`laya.service.d/10-cpuquota.conf`) sets `CPUQuota = clamp(nproc/2, 2, 8)
 > × 100 %` (max 800 %, 100 % when `nproc ≤ 2`), overriding the `100 %`
 > fallback in the unit — deleting the drop-in reverts it. The neutral `laya/`

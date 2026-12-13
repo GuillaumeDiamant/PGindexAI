@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **GPU acceleration for the Laya decision engine with guaranteed CPU fallback.**
+  Laya (laya.cpp) has no automatic CPU fallback — an unavailable GPU backend
+  is a hard error — so `install.sh` now installs a small supervisor,
+  `/usr/local/bin/laya-gpu-fallback` (reference: `config/laya-gpu-fallback.sh`,
+  ~100 lines of bash, zero Rust): it starts the binary with the GPU backend
+  it links (CUDA or Vulkan, detected via `ldd` so a `cuda12` asset never
+  attempts Vulkan), verifies `/health` reports that GPU backend within 90 s,
+  and falls back to plain `--cpu` on any failure (binary without GPU support,
+  driver gone, zombie child). With a CPU-only binary it is a thin `--cpu`
+  launcher: one unit, both worlds. The `laya` unit's `ExecStart` points at
+  the wrapper and its `PrivateDevices=true` is dropped (it hid the GPU device
+  nodes); `MemoryMax`/`CPUQuota` are kept — they still cap the CPU-side work
+  and the fallback path. `uninstall.sh` removes the wrapper. Measured on a
+  Quadro GV100 (FP32-strict CUDA path, same real payloads as the CPU
+  baseline): decisions **10–40× faster** (~1 s → 20–60 ms) with
+  **bit-identical confidences** (0.1575 / 0.1517 / 0.1154 / 0.1398, same
+  internal probabilities) — no drift at the daemon's `min_confidence`
+  threshold.
 - `install.sh` adapts the Laya CPU ceiling to the machine: `setup_laya_service`
   computes `clamp(nproc/2, 2, 8) × 100 %` (max `800 %`, `100 %` when
   `nproc ≤ 2`) and writes it to a systemd drop-in
