@@ -24,6 +24,9 @@ Environment=HOME=$HOME
 EnvironmentFile=-/etc/laya/laya.env
 
 # Resources — CPU inference server (~850 MB of weights + runtime)
+# CPUQuota=100% is the FALLBACK — install.sh writes a per-hardware drop-in
+# (laya.service.d/10-cpuquota.conf: clamp(nproc/2, 2, 8) × 100 %) that
+# overrides it. See laya_cpu_quota() in install.sh.
 MemoryMax=4G
 CPUQuota=100%
 

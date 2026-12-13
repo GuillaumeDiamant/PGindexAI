@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `install.sh` adapts the Laya CPU ceiling to the machine: `setup_laya_service`
+  computes `clamp(nproc/2, 2, 8) × 100 %` (max `800 %`, `100 %` when
+  `nproc ≤ 2`) and writes it to a systemd drop-in
+  (`laya.service.d/10-cpuquota.conf`) that overrides the unit's
+  `CPUQuota=100%` — which remains the conservative fallback (deleting the
+  drop-in reverts to it). Rationale: Laya is a bursty CPU inference server
+  (one forward pass of the ~421 M-parameter model per decision), such a pass
+  parallelizes well up to ~8 threads, then hits diminishing returns — while
+  the quota is a ceiling, not a reservation, so it cannot starve the rest of
+  the system.
+
 ## [0.4.5] - 2026-12-09
 
 ### Added

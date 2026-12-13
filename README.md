@@ -394,7 +394,7 @@ The script does the following automatically:
 | Step | Action |
 |-------|--------|
 | 1. Prerequisites | Checks PostgreSQL (with a **fail-fast admin-connection probe** — aborts **before any modification** with mode-specific diagnostics: peer `sudo -u postgres` or password `--pg-password`/`PG_PASSWORD`), Rust, sudo access |
-| 2. Laya service (**required**) | If the Laya binary + model are found on the machine, deploys the hardened `laya.service` unit and verifies `http://127.0.0.1:8080/health`; if missing, prints the **official install runbook** (laya.cpp release + Hugging Face model, SHA-256 verified) and offers to install in place (interactive prompt — a successful in-place install deploys the service in the **same run**); **aborts the install, before any database work, if Laya is still unavailable** |
+| 2. Laya service (**required**) | If the Laya binary + model are found on the machine, deploys the hardened `laya.service` unit — with a **hardware-adapted CPU ceiling**: a drop-in (`laya.service.d/10-cpuquota.conf`) sets `CPUQuota = clamp(nproc/2, 2, 8) × 100 %` (unit fallback: `100 %`) — and verifies `http://127.0.0.1:8080/health`; if missing, prints the **official install runbook** (laya.cpp release + Hugging Face model, SHA-256 verified) and offers to install in place (interactive prompt — a successful in-place install deploys the service in the **same run**); **aborts the install, before any database work, if Laya is still unavailable** |
 | 3. PostgreSQL | Detection via `SHOW config_file/hba_file/ssl`; **merges** `pg_stat_statements` into `shared_preload_libraries` (never overwrites); restarts if needed |
 | 4. Dedicated role | Creates `pgindexai` (non-superuser, **no password**); **adds** the `pg_ident` map `pgindexai_map: <your user> → pgindexai` and **prepends** the targeted line `local all pgindexai peer map=pgindexai_map` in `pg_hba.conf`; least-privilege grants **plus the observation table** `pgindexai.known_indexes` pre-created by the superuser (DML only for the daemon — CWE-829, see 06-deployment §1) |
 | 5. Compilation | `cargo test --all-targets` (only with `--test`) + `cargo build --release` |
@@ -482,8 +482,11 @@ hf download convaiinnovations/laya-typed-decisions \
 > and model (neutral `~/.local/share/laya/` layout first, then the legacy
 > `~/.local/share/pgindexai/` and `~/.local/share/laya-sql/` layouts) and
 > deploys a hardened `laya.service` unit (see `config/laya.service` for the
-> reference template). The neutral `laya/` name keeps the component reusable
-> by other tools.
+> reference template). The CPU ceiling adapts to the hardware: a drop-in
+> (`laya.service.d/10-cpuquota.conf`) sets `CPUQuota = clamp(nproc/2, 2, 8)
+> × 100 %` (max 800 %, 100 % when `nproc ≤ 2`), overriding the `100 %`
+> fallback in the unit — deleting the drop-in reverts it. The neutral `laya/`
+> name keeps the component reusable by other tools.
 > Laya is a **required** prerequisite: the installer configures it
 > **before** creating or attaching the target database and **aborts** if it
 > is missing or unhealthy — no database work without the decision engine.

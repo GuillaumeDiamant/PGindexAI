@@ -1930,6 +1930,38 @@ SERVICE
 # no database work without the decision engine. The daemon's own
 # "no-fallback" policy (observation mode until Laya is reachable) still
 # guards runtime; the installer simply guarantees Laya comes first.
+#
+# laya_cpu_quota — per-hardware CPU ceiling for the 'laya' service.
+# Laya is a bursty CPU inference server: ~0 % between decisions, and one
+# forward pass of the ~421 M-parameter model per decision. Such a pass
+# parallelizes well up to ~8 threads, then hits diminishing returns
+# (Amdahl: attention is sequential within each layer). The quota is a
+# ceiling, not a reservation, so raising it cannot starve the rest of the
+# system:
+#   nproc ≤ 2  → 100 %  (a second core would not help)
+#   nproc ≥ 3  → clamp(nproc / 2, 2, 8) × 100 %   (max: 800 %)
+# The unit body keeps CPUQuota=100% as the conservative FALLBACK; the
+# drop-in written by setup_laya_service overrides it with this value.
+laya_cpu_quota() {
+    local n
+    n="$(nproc 2>/dev/null || true)"
+    case "$n" in
+        ''|*[!0-9]*) n=2 ;;
+    esac
+    if (( n <= 2 )); then
+        echo 100
+        return 0
+    fi
+    local cores=$(( n / 2 ))
+    if (( cores < 2 )); then
+        cores=2
+    fi
+    if (( cores > 8 )); then
+        cores=8
+    fi
+    echo $(( cores * 100 ))
+}
+
 setup_laya_service() {
     step "Laya decision engine (REQUIRED — before the database steps)..."
 
@@ -2064,8 +2096,16 @@ setup_laya_service() {
         info "Laya channel key generated → $key_file (0640 root:$TARGET_USER)"
     fi
 
+    # Per-hardware CPU ceiling (laya_cpu_quota) + the drop-in that carries
+    # it — computed BEFORE the dry-run branch so both paths print it.
+    local cpu_quota
+    cpu_quota="$(laya_cpu_quota)"
+    local dropin_dir="/etc/systemd/system/${LAYA_SERVICE_NAME}.service.d"
+    local dropin_file="${dropin_dir}/10-cpuquota.conf"
+
     if $DRY_RUN; then
-        echo -e "${CYAN}[dry-run]${NC} write $service_file (User=$TARGET_USER, MemoryMax=4G, CPUQuota=100%)"
+        echo -e "${CYAN}[dry-run]${NC} write $service_file (User=$TARGET_USER, MemoryMax=4G, CPUQuota=100% fallback)"
+        echo -e "${CYAN}[dry-run]${NC} write $dropin_file (CPUQuota=${cpu_quota}% — computed from $(nproc 2>/dev/null || echo '?') cores)"
         if [[ -f "$key_file" ]]; then
             echo -e "${CYAN}[dry-run]${NC} reuse the Laya channel key from $key_file"
         else
@@ -2111,6 +2151,9 @@ Environment=HOME=$TARGET_HOME
 EnvironmentFile=-$key_file
 
 # Resources — CPU inference server (~850 MB of weights + runtime)
+# CPUQuota=100% is the FALLBACK — setup_laya_service writes a per-hardware
+# drop-in (laya.service.d/10-cpuquota.conf: clamp(nproc/2, 2, 8) × 100 %)
+# that overrides it. See laya_cpu_quota().
 MemoryMax=4G
 CPUQuota=100%
 
@@ -2136,6 +2179,21 @@ SERVICE
 
     run sudo install -m 644 "$tmp" "$service_file"
     run rm -f "$tmp"
+
+    # Per-hardware CPU ceiling: the unit above keeps CPUQuota=100% as the
+    # conservative fallback; this drop-in overrides it with the value
+    # computed for THIS machine (laya_cpu_quota: clamp(nproc/2, 2, 8) ×
+    # 100 %, max 800 %). Kept in a separate drop-in — not in the unit
+    # body — so the machine-derived value lives in its own file, and
+    # removing that file is a safe one-step revert to 100 %.
+    local quota_tmp
+    quota_tmp="$(mktemp)"
+    printf '[Service]\nCPUQuota=%s%%\n' "$cpu_quota" >"$quota_tmp"
+    run sudo install -d -m 0755 -o root -g root "$dropin_dir"
+    run sudo install -m 0644 "$quota_tmp" "$dropin_file"
+    run rm -f "$quota_tmp"
+    info "Laya CPU ceiling → $dropin_file (CPUQuota=${cpu_quota}%, from $(nproc 2>/dev/null || echo '?') cores)"
+
     run sudo systemctl daemon-reload
     run sudo systemctl enable "$LAYA_SERVICE_NAME"
     run sudo systemctl restart "$LAYA_SERVICE_NAME"
