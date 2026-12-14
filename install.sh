@@ -1980,7 +1980,15 @@ laya_write_gpu_fallback() {
     fi
     local tmp
     tmp="$(mktemp)"
-    cat > "$tmp" <<WRAPPER
+    # Quoted delimiter ('WRAPPER'): the body is a SELF-CONTAINED script whose
+    # $vars ($1/$2/$3, $BIN, $MODEL, $PORT, $*, command substitutions…) are
+    # meant to be evaluated at RUNTIME by the wrapper, not at install time.
+    # Quoting keeps them literal in the installed file. (Contrast the
+    # <<SERVICE / <<EOF heredocs above, which are templates and DO need
+    # per-machine expansion.) An unquoted <<WRAPPER made the outer shell
+    # expand ${1:?…} while writing the file → install aborted with
+    # "usage: laya-gpu-fallback …" on every run without positional args.
+    cat > "$tmp" <<'WRAPPER'
 #!/usr/bin/env bash
 # laya-gpu-fallback — GPU→CPU supervisor for the Laya inference server.
 #
