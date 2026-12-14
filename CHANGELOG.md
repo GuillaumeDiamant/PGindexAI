@@ -26,6 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each run). `sql/rerun_demo.sh --bench[=N]` chains the demo reset and the
   bench in one call — the bench is only meaningful right after a reset,
   because a converged demo yields 0 proposals (empty Laya/DDL rows).
+  The report starts with an environment block (also written at the top of
+  `sql/bench_profile.log`): the Laya inference method — `GPU — CUDA
+  (backend : CUDA0)`, `GPU — Vulkan …`, or `CPU`, `inconnue` if Laya is
+  unreachable — queried on Laya's `/health` (the `backend` field, as checked
+  by `config/laya-gpu-fallback.sh`), plus the machine characteristics (CPU
+  model and core count, RAM, and the GPU in use: the specific CUDA device
+  when Laya reports one, otherwise the first `nvidia-smi` GPU, or the VGA/3D
+  card via `lspci`).
 
 ## [0.4.6] - 2026-12-13
 

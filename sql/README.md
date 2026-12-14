@@ -521,6 +521,14 @@ the DDLs, and the total cycle time. It runs N cycles of
 the one-line JSON profiles (tracing target `pgindexai.profile`) into a
 mean/min/max report.
 
+The report starts with an **environment block** (also written at the top of
+`sql/bench_profile.log`): the Laya inference method queried on Laya's
+`/health` — `GPU — CUDA (backend : CUDA0)`, `GPU — Vulkan …`, or `CPU`,
+`inconnue` if Laya is unreachable — and the machine characteristics (CPU
+model and core count, RAM, and the GPU in use: the specific CUDA device when
+Laya reports one, otherwise the first `nvidia-smi` GPU, or the VGA/3D card
+via `lspci`).
+
 ```bash
 # ONE command: reset the demo, then bench 7 cycles
 ./rerun_demo.sh --bench            # or: ./rerun_demo.sh --bench=10

@@ -26,6 +26,10 @@
 #   --verbose     affiche aussi la sortie brute de chaque cycle en direct
 #                 sur l'écran (mode tee), au lieu de ne laisser que le rapport
 #
+# Le rapport commence par la méthode d'inférence détectée (GPU CUDA /
+# GPU Vulkan / CPU — interrogée sur le /health de Laya, via `laya.url` de
+# la config) et les caractéristiques de la machine (CPU, RAM, GPU).
+#
 # Env :
 #   PGINDEXAI_BIN  force le binaire (défaut : target/release/pgindexai du
 #                  repo, sinon le `pgindexai` du PATH)
@@ -38,12 +42,12 @@ set -euo pipefail
 
 N=""
 CFG=""
-EXTRA=""
+EXTRA_ARGS=()
 VERBOSE=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run)
-      EXTRA="--dry-run"
+      EXTRA_ARGS+=("--dry-run")
       ;;
     --verbose)
       VERBOSE=1
@@ -109,17 +113,72 @@ case "$N" in (*[!0-9]*|'') echo "erreur : N doit être un entier positif ($N)" >
 LOG="$REPO_ROOT/sql/bench_profile.log"
 : >"$LOG"
 
+# --- Méthode d'inférence (CPU/GPU) + caractéristiques de la machine -----
+# Méthode Laya : interrogée sur son /health (le JSON porte le champ
+# "backend" : CUDA0 / Vulkan1 / CPU — c'est ce que le wrapper
+# laya-gpu-fallback vérifie au démarrage).
+LAYA_URL="$(awk '/^laya:/{f=1;next} f&&/^[a-z]/{f=0} f&&/^[[:space:]]+url:/{print;exit}' "$CFG" 2>/dev/null \
+  | sed -E 's/^[[:space:]]+url:[[:space:]]*//; s/^"//; s/"[[:space:]]*(#.*)?$//' || true)"
+B=""
+if [ -n "$LAYA_URL" ] && command -v curl >/dev/null 2>&1; then
+  HEALTH="$(curl -sk --max-time 4 "$LAYA_URL/health" 2>/dev/null || true)"
+  B="$(grep -oE '"backend":"[^"]*"' <<<"$HEALTH" | head -1 | sed -E 's/.*:"([^"]*)".*/\1/' || true)"
+fi
+case "$B" in
+  CUDA*)   LAYA_METHOD="GPU — CUDA (backend : $B)" ;;
+  Vulkan*) LAYA_METHOD="GPU — Vulkan (backend : $B)" ;;
+  CPU)     LAYA_METHOD="CPU" ;;
+  "")      LAYA_METHOD="inconnue (Laya injoignable ou /health indisponible)" ;;
+  *)       LAYA_METHOD="$B" ;;
+esac
+CPU_MODEL="$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo 2>/dev/null | head -1 || true)"
+CPU_CORES="$(nproc 2>/dev/null || echo '?')"
+MEM_TOTAL="$(awk '/MemTotal/ {printf "%.0f Go", $2/1048576}' /proc/meminfo 2>/dev/null || echo '?')"
+# GPU : si Laya est en CUDA, on pointe sur CE GPU (multi-GPU : l'index est
+# dans le backend, CUDA0/CUDA1…) ; sinon le premier GPU (nvidia-smi), ou
+# la carte VGA/3D (lspci) si nvidia-smi est absent (Vulkan/AMD/Intel).
+GPU_INFO=""
+if command -v nvidia-smi >/dev/null 2>&1; then
+  IDX=""
+  case "$B" in (CUDA[0-9]*) IDX="${B#CUDA}" ;; esac
+  if [ -n "$IDX" ]; then
+    GPU_INFO="$(nvidia-smi -i "$IDX" --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>/dev/null | head -1 || true)"
+  fi
+  [ -n "$GPU_INFO" ] || GPU_INFO="$(nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>/dev/null | head -1 || true)"
+elif command -v lspci >/dev/null 2>&1; then
+  GPU_INFO="$(lspci 2>/dev/null | grep -iE 'vga compatible|3d controller|display controller' | head -2 | paste -sd ';' - || true)"
+fi
+GPU_INFO="${GPU_INFO//, / | }"
+[ -n "$GPU_INFO" ] || GPU_INFO="n/d (ni nvidia-smi ni lspci dispo)"
+ENV_BLOCK="laya.url        : ${LAYA_URL:-?}
+méthode Laya    : $LAYA_METHOD
+CPU             : ${CPU_MODEL:-?} — ${CPU_CORES} cœurs
+RAM             : ${MEM_TOTAL}
+GPU             : ${GPU_INFO}"
+
+{
+  echo "# environnement (mesuré au lancement du bench)"
+  echo "$ENV_BLOCK"
+  echo
+} >>"$LOG"
+
+EXTRA_DESC=""
+if [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then EXTRA_DESC=" (${EXTRA_ARGS[*]})"; fi
+VFLAG=""
+if [ "$VERBOSE" -eq 1 ]; then VFLAG=" [--verbose]"; fi
 echo "binaire : $BIN"
 echo "config  : $CFG"
-echo "cycles  : $N${EXTRA:+ ($EXTRA)}${VERBOSE:+ [--verbose]}"
+echo "cycles  : $N$EXTRA_DESC$VFLAG"
+echo
+echo "$ENV_BLOCK"
 echo
 
 run_cycle() {
   # --verbose : la sortie du cycle passe aussi à l'écran, en direct (tee).
   if [ "$VERBOSE" -eq 1 ]; then
-    "$BIN" run --config "$CFG" --profile $EXTRA 2>&1 | tee -a "$LOG"
+    "$BIN" run --config "$CFG" --profile "${EXTRA_ARGS[@]}" 2>&1 | tee -a "$LOG"
   else
-    "$BIN" run --config "$CFG" --profile $EXTRA >>"$LOG" 2>&1
+    "$BIN" run --config "$CFG" --profile "${EXTRA_ARGS[@]}" >>"$LOG" 2>&1
   fi
 }
 
