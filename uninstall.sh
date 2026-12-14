@@ -196,6 +196,15 @@ stop_service() {
         run sudo systemctl reset-failed laya 2>/dev/null || true
         info "Laya service stopped, disabled, unit removed"
     fi
+    # CPU ceiling drop-in (v0.4.6): install.sh writes
+    # laya.service.d/10-cpuquota.conf to override the unit's CPUQuota=100%.
+    # Remove it with the unit — otherwise it is left orphaned (systemd ignores
+    # drop-ins of a missing unit, so it is harmless, but it is cruft).
+    local laya_dropin_dir="/etc/systemd/system/laya.service.d"
+    if [[ -d "$laya_dropin_dir" ]]; then
+        run sudo rm -rf "$laya_dropin_dir"
+        info "Laya CPU ceiling drop-in removed ($laya_dropin_dir)"
+    fi
     # GPU→CPU supervisor wrapper (installed by install.sh, used by the unit)
     local laya_wrapper="/usr/local/bin/laya-gpu-fallback"
     if [[ -f "$laya_wrapper" ]]; then
@@ -416,7 +425,7 @@ verify() {
     echo ""
     echo "  Service    : $SERVICE_NAME — stopped, unit removed"
     echo "  TLS proxy  : laya-tls-proxy — unit + /etc/laya/tls keypair + binary removed (v0.4.0)"
-    echo "  Laya       : unit removed (binary + models PRESERVED — external component)"
+    echo "  Laya       : unit + CPU ceiling drop-in removed (binary + models PRESERVED — external component)"
     echo "  Binary    : $BIN_PATH — removed"
     echo "  Files   : config, data, logs removed"
     if $PURGE; then
