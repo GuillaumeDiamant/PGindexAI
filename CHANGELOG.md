@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.7] - 2026-12-14
+
 ### Added
 
 - **Per-cycle performance profile (`--profile`) and bench.**
