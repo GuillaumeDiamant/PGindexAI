@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bench-profile.sh — breakdown de performance par couche/étape d'un cycle
+# bench_profile.sh — breakdown de performance par couche/étape d'un cycle
 # PGindexAI, avec la durée moyenne d'un appel Laya.
 #
 # Lance N cycles complets (`pgindexai run --profile`, Laya + DDL réels) et
@@ -8,10 +8,13 @@
 # `json` (production) et `text` : l'ancrage de recherche est le mot
 # `cycle_profile`, pas la marque quotée (échapée en format json).
 #
-# À exécuter sur l'hôte où Laya est servi (GPU ou CPU).
+# À exécuter sur l'hôte où Laya est servi (GPU ou CPU). La base démo doit
+# avoir été (ré)initialisée juste avant, sinon l'analyse produit 0
+# proposition et le bench ne mesure que la partie SQL — voir
+# `sql/rerun_demo.sh --bench` pour l'appel global (reset + bench).
 #
 # Usage :
-#   ./bench-profile.sh [N] [chemin-config] [--dry-run]
+#   sql/bench_profile.sh [N] [chemin-config] [--dry-run]
 #   (les arguments dans n'importe quel ordre)
 #
 #   N             nombre de cycles (défaut : 7, comme le bench de référence)
@@ -22,8 +25,8 @@
 #                 restent nuls — sert à isoler les 3 couches d'analyse)
 #
 # Env :
-#   PGINDEXAI_BIN  force le binaire (défaut : target/release/pgindexai si
-#                  présent à côté du script, sinon le `pgindexai` du PATH)
+#   PGINDEXAI_BIN  force le binaire (défaut : target/release/pgindexai du
+#                  repo, sinon le `pgindexai` du PATH)
 #
 # Le rapport est écrit sur stdout ; les logs bruts de chaque cycle sont
 # conservés dans un fichier temporaire (affiché à la fin) pour réexamen.
@@ -40,7 +43,7 @@ for arg in "$@"; do
       ;;
     --*)
       echo "erreur : option inconnue : $arg" >&2
-      echo "usage : ./bench-profile.sh [N] [chemin-config] [--dry-run]" >&2
+      echo "usage : sql/bench_profile.sh [N] [chemin-config] [--dry-run]" >&2
       exit 1
       ;;
     *)
@@ -54,14 +57,15 @@ for arg in "$@"; do
 done
 N="${N:-7}"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Le script vit dans sql/ ; le repo est le répertoire parent.
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # Chemin de config : argument explicite, sinon les emplacements usuels.
 if [ -z "$CFG" ]; then
   for c in \
     "/etc/PGindexAI/PGindexAI.yaml" \
     "$HOME/.config/PGindexAI/PGindexAI.yaml" \
-    "$SCRIPT_DIR/config/PGindexAI.yaml"
+    "$REPO_ROOT/config/PGindexAI.yaml"
   do
     if [ -f "$c" ]; then
       CFG="$c"
@@ -73,19 +77,19 @@ if [ -z "$CFG" ] || [ ! -f "$CFG" ]; then
   {
     echo "erreur : config PGindexAI.yaml introuvable (cherché : /etc/PGindexAI/, ~/.config/PGindexAI/, config/ du repo)"
     echo "la trouver : find /etc \$HOME -name 'PGindexAI.yaml' 2>/dev/null | head"
-    echo "puis relancer : ./bench-profile.sh <N> <chemin-config>"
+    echo "puis relancer : sql/bench_profile.sh <N> <chemin-config>"
   } >&2
   exit 1
 fi
 if [ -n "${PGINDEXAI_BIN:-}" ]; then
   BIN="$PGINDEXAI_BIN"
-elif [ -x "$SCRIPT_DIR/target/release/pgindexai" ]; then
-  BIN="$SCRIPT_DIR/target/release/pgindexai"
+elif [ -x "$REPO_ROOT/target/release/pgindexai" ]; then
+  BIN="$REPO_ROOT/target/release/pgindexai"
 else
   BIN="$(command -v pgindexai || true)"
 fi
 [ -n "$BIN" ] && [ -x "$BIN" ] || {
-  echo "erreur : binaire pgindexai introuvable (PGINDEXAI_BIN, target/release/ ou PATH)" >&2
+  echo "erreur : binaire pgindexai introuvable (PGINDEXAI_BIN, target/release/ du repo, ou PATH)" >&2
   exit 1
 }
 

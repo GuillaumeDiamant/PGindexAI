@@ -36,7 +36,7 @@ struct Cli {
     /// Emit a per-cycle performance profile (one JSON line per cycle on the
     /// `pgindexai.profile` target): timings per analysis layer, per Laya
     /// call (deep_health + average decision), and DDL time. Zero overhead
-    /// when not set. See `bench-profile.sh` for the aggregation.
+    /// when not set. See `sql/bench_profile.sh` for the aggregation.
     #[arg(long, global = true)]
     profile: bool,
 }
