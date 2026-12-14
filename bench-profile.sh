@@ -11,12 +11,15 @@
 # À exécuter sur l'hôte où Laya est servi (GPU ou CPU).
 #
 # Usage :
-#   ./bench-profile.sh [N] [config] [dry-run]
+#   ./bench-profile.sh [N] [chemin-config] [--dry-run]
+#   (les arguments dans n'importe quel ordre)
 #
-#   N        nombre de cycles (défaut : 7, comme le bench de référence)
-#   config   chemin de PGindexAI.yaml (défaut : /etc/PGindexAI/PGindexAI.yaml)
-#   dry-run  si présent : cycles sans Laya ni DDL (les champs Laya/DDL du
-#            rapport restent nuls — sert à isoler les 3 couches d'analyse)
+#   N             nombre de cycles (défaut : 7, comme le bench de référence)
+#   chemin-config chemin de PGindexAI.yaml. Si omis, les emplacements
+#                 usuels sont essayés : /etc/PGindexAI/PGindexAI.yaml,
+#                 ~/.config/PGindexAI/PGindexAI.yaml, config/ du repo
+#   --dry-run     cycles sans Laya ni DDL (les champs Laya/DDL du rapport
+#                 restent nuls — sert à isoler les 3 couches d'analyse)
 #
 # Env :
 #   PGINDEXAI_BIN  force le binaire (défaut : target/release/pgindexai si
@@ -27,12 +30,53 @@
 
 set -euo pipefail
 
-N="${1:-7}"
-CFG="${2:-/etc/PGindexAI/PGindexAI.yaml}"
+N=""
+CFG=""
 EXTRA=""
-[ "${3:-}" = "dry-run" ] && EXTRA="--dry-run"
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run)
+      EXTRA="--dry-run"
+      ;;
+    --*)
+      echo "erreur : option inconnue : $arg" >&2
+      echo "usage : ./bench-profile.sh [N] [chemin-config] [--dry-run]" >&2
+      exit 1
+      ;;
+    *)
+      if [ -z "$N" ] && [[ "$arg" =~ ^[0-9]+$ ]]; then
+        N="$arg"
+      else
+        CFG="$arg"
+      fi
+      ;;
+  esac
+done
+N="${N:-7}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Chemin de config : argument explicite, sinon les emplacements usuels.
+if [ -z "$CFG" ]; then
+  for c in \
+    "/etc/PGindexAI/PGindexAI.yaml" \
+    "$HOME/.config/PGindexAI/PGindexAI.yaml" \
+    "$SCRIPT_DIR/config/PGindexAI.yaml"
+  do
+    if [ -f "$c" ]; then
+      CFG="$c"
+      break
+    fi
+  done
+fi
+if [ -z "$CFG" ] || [ ! -f "$CFG" ]; then
+  {
+    echo "erreur : config PGindexAI.yaml introuvable (cherché : /etc/PGindexAI/, ~/.config/PGindexAI/, config/ du repo)"
+    echo "la trouver : find /etc \$HOME -name 'PGindexAI.yaml' 2>/dev/null | head"
+    echo "puis relancer : ./bench-profile.sh <N> <chemin-config>"
+  } >&2
+  exit 1
+fi
 if [ -n "${PGINDEXAI_BIN:-}" ]; then
   BIN="$PGINDEXAI_BIN"
 elif [ -x "$SCRIPT_DIR/target/release/pgindexai" ]; then
@@ -42,10 +86,6 @@ else
 fi
 [ -n "$BIN" ] && [ -x "$BIN" ] || {
   echo "erreur : binaire pgindexai introuvable (PGINDEXAI_BIN, target/release/ ou PATH)" >&2
-  exit 1
-}
-[ -f "$CFG" ] || {
-  echo "erreur : config introuvable : $CFG" >&2
   exit 1
 }
 
