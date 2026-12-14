@@ -14,7 +14,7 @@
 # `sql/rerun_demo.sh --bench` pour l'appel global (reset + bench).
 #
 # Usage :
-#   sql/bench_profile.sh [N] [chemin-config] [--dry-run]
+#   sql/bench_profile.sh [N] [chemin-config] [--dry-run] [--verbose]
 #   (les arguments dans n'importe quel ordre)
 #
 #   N             nombre de cycles (défaut : 7, comme le bench de référence)
@@ -23,27 +23,34 @@
 #                 ~/.config/PGindexAI/PGindexAI.yaml, config/ du repo
 #   --dry-run     cycles sans Laya ni DDL (les champs Laya/DDL du rapport
 #                 restent nuls — sert à isoler les 3 couches d'analyse)
+#   --verbose     affiche aussi la sortie brute de chaque cycle en direct
+#                 sur l'écran (mode tee), au lieu de ne laisser que le rapport
 #
 # Env :
 #   PGINDEXAI_BIN  force le binaire (défaut : target/release/pgindexai du
 #                  repo, sinon le `pgindexai` du PATH)
 #
 # Le rapport est écrit sur stdout ; les logs bruts de chaque cycle sont
-# conservés dans un fichier temporaire (affiché à la fin) pour réexamen.
+# conservés dans sql/bench_profile.log (gitignoré, écrasé à chaque run)
+# pour réexamen — affichés en direct aussi si --verbose est passé.
 
 set -euo pipefail
 
 N=""
 CFG=""
 EXTRA=""
+VERBOSE=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run)
       EXTRA="--dry-run"
       ;;
+    --verbose)
+      VERBOSE=1
+      ;;
     --*)
       echo "erreur : option inconnue : $arg" >&2
-      echo "usage : sql/bench_profile.sh [N] [chemin-config] [--dry-run]" >&2
+      echo "usage : sql/bench_profile.sh [N] [chemin-config] [--dry-run] [--verbose]" >&2
       exit 1
       ;;
     *)
@@ -96,18 +103,29 @@ fi
 case "$N" in (*[!0-9]*|'') echo "erreur : N doit être un entier positif ($N)" >&2; exit 1;; esac
 [ "$N" -ge 1 ] || { echo "erreur : N >= 1" >&2; exit 1; }
 
-LOG="$(mktemp /tmp/pgindexai-bench-XXXXXX)"
-# NB : pas de trap de suppression — le fichier est conservé pour réexamen
-# (affiché à la fin), c'est l'utilisateur qui le supprime.
+# Log des cycles bruts : à côté du script (convention du repo : les logs
+# vivent au côté de leur producteur, cf. demo_install.log / rerun_demo.log),
+# gitignoré, écrasé à chaque run.
+LOG="$REPO_ROOT/sql/bench_profile.log"
+: >"$LOG"
 
 echo "binaire : $BIN"
 echo "config  : $CFG"
-echo "cycles  : $N${EXTRA:+ ($EXTRA)}"
+echo "cycles  : $N${EXTRA:+ ($EXTRA)}${VERBOSE:+ [--verbose]}"
 echo
+
+run_cycle() {
+  # --verbose : la sortie du cycle passe aussi à l'écran, en direct (tee).
+  if [ "$VERBOSE" -eq 1 ]; then
+    "$BIN" run --config "$CFG" --profile $EXTRA 2>&1 | tee -a "$LOG"
+  else
+    "$BIN" run --config "$CFG" --profile $EXTRA >>"$LOG" 2>&1
+  fi
+}
 
 for i in $(seq 1 "$N"); do
   printf 'cycle %2d/%d ... ' "$i" "$N"
-  if "$BIN" run --config "$CFG" --profile $EXTRA >>"$LOG" 2>&1; then
+  if run_cycle; then
     echo "ok"
   else
     echo "échec (continuation)"
@@ -224,4 +242,4 @@ else
 fi
 
 echo
-echo "logs bruts : $LOG (conservés pour réexamen — supprimer à la main si besoin)"
+echo "logs bruts : $LOG (écrasé à chaque run — conservé pour réexamen)"

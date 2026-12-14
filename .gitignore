@@ -17,3 +17,5 @@ Thumbs.db
 demo_install.log
 # Demo reset artifact (full raw psql output of sql/rerun_demo.sh)
 rerun_demo.log
+# Bench artifact (raw output of every cycle, overwritten each run)
+bench_profile.log
