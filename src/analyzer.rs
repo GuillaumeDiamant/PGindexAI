@@ -1,6 +1,7 @@
 use deadpool_postgres::Pool;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
@@ -9,6 +10,7 @@ use crate::ddl;
 use crate::index_log::IndexLogWriter;
 use crate::laya::{DecisionAction, LayaClient, Proposal};
 use crate::naming;
+use crate::profile::CycleProfile;
 use crate::state::DaemonState;
 
 /// Length limit for identifiers copied into a `reason` (Laya payload)
@@ -60,20 +62,35 @@ impl Analyzer {
         self.config.thresholds.max_proposals_per_cycle
     }
 
-    /// Run a full analysis cycle
+    /// Run a full analysis cycle.
+    ///
+    /// `profile` (opt-in via `--profile`): when `Some`, each analysis layer
+    /// records its wall time; the cycle is then profiled end-to-end by the
+    /// caller. When `None`, nothing is measured.
     pub async fn analyze_cycle(
         &self,
+        mut profile: Option<&mut CycleProfile>,
     ) -> Result<Vec<Proposal>, Box<dyn std::error::Error + Sync + Send>> {
         let mut proposals = Vec::new();
 
         // 1. Unused index analysis (observation window required)
         if self.config.actions.drop_unused {
-            proposals.extend(self.analyze_unused().await?);
+            let t = Instant::now();
+            let layer = self.analyze_unused().await?;
+            if let Some(p) = profile.as_deref_mut() {
+                p.set_unused(&t);
+            }
+            proposals.extend(layer);
         }
 
         // 2. Fragmentation analysis
         if self.config.actions.rebuild_fragmented {
-            proposals.extend(self.analyze_fragmentation().await?);
+            let t = Instant::now();
+            let layer = self.analyze_fragmentation().await?;
+            if let Some(p) = profile.as_deref_mut() {
+                p.set_fragmentation(&t);
+            }
+            proposals.extend(layer);
         }
 
         // 3. Missing SARGable index detection
@@ -81,7 +98,12 @@ impl Analyzer {
         if self.daemon_state.is_degraded() {
             warn!("DEGRADED mode: missing-index detection is DISABLED (pg_stat_statements unavailable)");
         } else {
-            proposals.extend(self.analyze_missing_sargable().await?);
+            let t = Instant::now();
+            let layer = self.analyze_missing_sargable().await?;
+            if let Some(p) = profile.as_deref_mut() {
+                p.set_sargable(&t);
+            }
+            proposals.extend(layer);
         }
 
         // Total budget per cycle (each detector is also bounded in SQL)
@@ -513,9 +535,14 @@ impl Analyzer {
     ///
     /// "No fallback" policy: if Laya is unreachable, NO decision
     /// is applied (the proposals are simply logged).
+    ///
+    /// `profile` (opt-in via `--profile`): when `Some`, the `deep_health()`
+    /// call, every `decision()` call, and every executed DDL record their
+    /// wall time. When `None`, nothing is measured.
     pub async fn apply_proposals(
         &self,
         proposals: &[Proposal],
+        mut profile: Option<&mut CycleProfile>,
     ) -> Result<ApplyResult, Box<dyn std::error::Error + Sync + Send>> {
         let mut applied = Vec::new();
         let mut skipped = Vec::new();
@@ -525,6 +552,7 @@ impl Analyzer {
         }
 
         // Single check of Laya availability (deep health check)
+        let t = Instant::now();
         match self.laya.deep_health().await {
             Ok(_) => debug!("Laya available (deep health OK)"),
             Err(e) => {
@@ -533,8 +561,14 @@ impl Analyzer {
                     e,
                     proposals.len()
                 );
+                if let Some(p) = profile.as_deref_mut() {
+                    p.set_laya_deep_health(&t);
+                }
                 return Ok(ApplyResult { applied, skipped });
             }
+        }
+        if let Some(p) = profile.as_deref_mut() {
+            p.set_laya_deep_health(&t);
         }
 
         for proposal in proposals {
@@ -545,8 +579,12 @@ impl Analyzer {
             let payload = LayaClient::build_payload(&proposal.reason, criteria);
 
             // Call Laya
+            let t = Instant::now();
             match self.laya.decision(&payload).await {
                 Ok(response) => {
+                    if let Some(p) = profile.as_deref_mut() {
+                        p.add_laya_decision(&t);
+                    }
                     let choice = response.answers.action.choice;
                     let confidence = response.answers.action.confidence;
 
@@ -625,6 +663,7 @@ impl Analyzer {
                                         }
                                         _ => proposal.ddl.clone(),
                                     };
+                                    let t_ddl = Instant::now();
                                     match ddl::execute_create_index(
                                         &self.pool,
                                         &ddl_to_run,
@@ -637,9 +676,15 @@ impl Analyzer {
                                     .await
                                     {
                                         Ok(ddl::DdlOutcome::Applied) => {
+                                            if let Some(p) = profile.as_deref_mut() {
+                                                p.add_ddl(&t_ddl);
+                                            }
                                             applied.push(proposal.clone());
                                         }
                                         Ok(ddl::DdlOutcome::Skipped) => {
+                                            if let Some(p) = profile.as_deref_mut() {
+                                                p.add_ddl(&t_ddl);
+                                            }
                                             skipped.push(proposal.clone());
                                         }
                                         Err(e) => warn!("Failed to create index: {}", e),
@@ -652,6 +697,7 @@ impl Analyzer {
                                     // Get the index size before dropping
                                     let size_bytes =
                                         self.get_index_size(&proposal.ddl).await.unwrap_or(0);
+                                    let t_ddl = Instant::now();
                                     match ddl::execute_drop_index(
                                         &self.pool,
                                         &proposal.ddl,
@@ -664,9 +710,15 @@ impl Analyzer {
                                     .await
                                     {
                                         Ok(ddl::DdlOutcome::Applied) => {
+                                            if let Some(p) = profile.as_deref_mut() {
+                                                p.add_ddl(&t_ddl);
+                                            }
                                             applied.push(proposal.clone());
                                         }
                                         Ok(ddl::DdlOutcome::Skipped) => {
+                                            if let Some(p) = profile.as_deref_mut() {
+                                                p.add_ddl(&t_ddl);
+                                            }
                                             skipped.push(proposal.clone());
                                         }
                                         Err(e) => warn!("Failed to drop index: {}", e),
@@ -681,6 +733,7 @@ impl Analyzer {
                                         .get_index_fragmentation(&proposal.ddl)
                                         .await
                                         .unwrap_or(0.0);
+                                    let t_ddl = Instant::now();
                                     match ddl::execute_reindex(
                                         &self.pool,
                                         &proposal.ddl,
@@ -694,11 +747,17 @@ impl Analyzer {
                                     .await
                                     {
                                         Ok(ddl::DdlOutcome::Applied) => {
+                                            if let Some(p) = profile.as_deref_mut() {
+                                                p.add_ddl(&t_ddl);
+                                            }
                                             applied.push(proposal.clone());
                                         }
                                         Ok(ddl::DdlOutcome::Skipped) => {
                                             // REINDEX has no IF EXISTS: in practice
                                             // this branch is never reached.
+                                            if let Some(p) = profile.as_deref_mut() {
+                                                p.add_ddl(&t_ddl);
+                                            }
                                             skipped.push(proposal.clone());
                                         }
                                         Err(e) => warn!("Failed to rebuild index: {}", e),
@@ -709,12 +768,19 @@ impl Analyzer {
                     }
                 }
                 Err(e) => {
+                    if let Some(p) = profile.as_deref_mut() {
+                        p.add_laya_decision(&t);
+                    }
                     warn!(
                         "Laya decision failed: {} — proposal skipped (no fallback)",
                         e
                     );
                 }
             }
+        }
+
+        if let Some(p) = profile.as_deref_mut() {
+            p.set_ddl_counts(applied.len() as u32, skipped.len() as u32);
         }
 
         if !skipped.is_empty() {

@@ -7,6 +7,7 @@ mod ddl;
 mod index_log;
 mod laya;
 mod naming;
+mod profile;
 mod state;
 
 use clap::{Parser, Subcommand};
@@ -31,6 +32,13 @@ struct Cli {
     /// Analyze and print proposals only — no Laya call, no DDL executed
     #[arg(long, global = true)]
     dry_run: bool,
+
+    /// Emit a per-cycle performance profile (one JSON line per cycle on the
+    /// `pgindexai.profile` target): timings per analysis layer, per Laya
+    /// call (deep_health + average decision), and DDL time. Zero overhead
+    /// when not set. See `bench-profile.sh` for the aggregation.
+    #[arg(long, global = true)]
+    profile: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -121,8 +129,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
     }
 
     match cli.command {
-        Command::Daemon => run_daemon(pool, laya, cfg, daemon_state, cli.dry_run).await,
-        Command::Run => run_once(pool, laya, cfg, daemon_state, cli.dry_run).await,
+        Command::Daemon => {
+            run_daemon(pool, laya, cfg, daemon_state, cli.dry_run, cli.profile).await
+        }
+        Command::Run => run_once(pool, laya, cfg, daemon_state, cli.dry_run, cli.profile).await,
     }
 }
 
@@ -133,11 +143,20 @@ async fn run_once(
     cfg: config::Config,
     daemon_state: DaemonState,
     dry_run: bool,
+    with_profile: bool,
 ) -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
     let analyzer = analyzer::Analyzer::new(pool, laya, cfg, daemon_state);
 
+    let cycle_start = std::time::Instant::now();
+    // `None` when `--profile` is not set: nothing is measured, zero overhead.
+    let mut prof = if with_profile {
+        Some(profile::CycleProfile::new(dry_run))
+    } else {
+        None
+    };
+
     // Analyze
-    let proposals = match analyzer.analyze_cycle().await {
+    let proposals = match analyzer.analyze_cycle(prof.as_mut()).await {
         Ok(p) => p,
         Err(e) => {
             error!("Analysis error: {e}");
@@ -155,16 +174,25 @@ async fn run_once(
             "DRY-RUN: skipping Laya + DDL — {} proposal(s) NOT applied",
             proposals.len()
         );
+        if let Some(p) = prof.as_mut() {
+            p.finish(&cycle_start, proposals.len());
+            p.emit();
+        }
         return Ok(());
     }
 
     // Apply the Laya decisions
-    let result = analyzer.apply_proposals(&proposals).await?;
+    let result = analyzer.apply_proposals(&proposals, prof.as_mut()).await?;
     info!(
         "Applied: {} proposal(s), skipped (no-op): {}",
         result.applied.len(),
         result.skipped.len()
     );
+
+    if let Some(p) = prof.as_mut() {
+        p.finish(&cycle_start, proposals.len());
+        p.emit();
+    }
 
     Ok(())
 }
@@ -176,6 +204,7 @@ async fn run_daemon(
     cfg: config::Config,
     daemon_state: DaemonState,
     dry_run: bool,
+    with_profile: bool,
 ) -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
     let cycle_secs = cfg.thresholds.cycle_seconds;
 
@@ -191,9 +220,15 @@ async fn run_daemon(
 
     loop {
         let start = std::time::Instant::now();
+        // One profile per cycle (`None` when `--profile` is not set).
+        let mut prof = if with_profile {
+            Some(profile::CycleProfile::new(dry_run))
+        } else {
+            None
+        };
 
         // Analyze
-        let proposals = match analyzer.analyze_cycle().await {
+        let proposals = match analyzer.analyze_cycle(prof.as_mut()).await {
             Ok(p) => p,
             Err(e) => {
                 error!("Analysis error: {e}");
@@ -214,7 +249,7 @@ async fn run_daemon(
 
         // Apply (unless dry-run)
         if !dry_run {
-            match analyzer.apply_proposals(&proposals).await {
+            match analyzer.apply_proposals(&proposals, prof.as_mut()).await {
                 Ok(result) => {
                     info!(
                         "Applied: {} proposal(s), skipped (no-op): {}",
@@ -228,6 +263,11 @@ async fn run_daemon(
             }
         } else {
             info!("DRY-RUN: skipping Laya + DDL this cycle");
+        }
+
+        if let Some(p) = prof.as_mut() {
+            p.finish(&start, proposals.len());
+            p.emit();
         }
 
         // Wait for the next cycle — interruptible by Ctrl-C or SIGTERM
