@@ -77,7 +77,7 @@ impl Analyzer {
         if self.config.actions.drop_unused {
             let t = Instant::now();
             let layer = self.analyze_unused().await?;
-            if let Some(p) = profile.as_deref_mut() {
+            if let Some(p) = profile.as_mut() {
                 p.set_unused(&t);
             }
             proposals.extend(layer);
@@ -87,7 +87,7 @@ impl Analyzer {
         if self.config.actions.rebuild_fragmented {
             let t = Instant::now();
             let layer = self.analyze_fragmentation().await?;
-            if let Some(p) = profile.as_deref_mut() {
+            if let Some(p) = profile.as_mut() {
                 p.set_fragmentation(&t);
             }
             proposals.extend(layer);
@@ -100,7 +100,7 @@ impl Analyzer {
         } else {
             let t = Instant::now();
             let layer = self.analyze_missing_sargable().await?;
-            if let Some(p) = profile.as_deref_mut() {
+            if let Some(p) = profile.as_mut() {
                 p.set_sargable(&t);
             }
             proposals.extend(layer);
@@ -561,13 +561,13 @@ impl Analyzer {
                     e,
                     proposals.len()
                 );
-                if let Some(p) = profile.as_deref_mut() {
+                if let Some(p) = profile.as_mut() {
                     p.set_laya_deep_health(&t);
                 }
                 return Ok(ApplyResult { applied, skipped });
             }
         }
-        if let Some(p) = profile.as_deref_mut() {
+        if let Some(p) = profile.as_mut() {
             p.set_laya_deep_health(&t);
         }
 
@@ -582,7 +582,7 @@ impl Analyzer {
             let t = Instant::now();
             match self.laya.decision(&payload).await {
                 Ok(response) => {
-                    if let Some(p) = profile.as_deref_mut() {
+                    if let Some(p) = profile.as_mut() {
                         p.add_laya_decision(&t);
                     }
                     let choice = response.answers.action.choice;
@@ -676,13 +676,13 @@ impl Analyzer {
                                     .await
                                     {
                                         Ok(ddl::DdlOutcome::Applied) => {
-                                            if let Some(p) = profile.as_deref_mut() {
+                                            if let Some(p) = profile.as_mut() {
                                                 p.add_ddl(&t_ddl);
                                             }
                                             applied.push(proposal.clone());
                                         }
                                         Ok(ddl::DdlOutcome::Skipped) => {
-                                            if let Some(p) = profile.as_deref_mut() {
+                                            if let Some(p) = profile.as_mut() {
                                                 p.add_ddl(&t_ddl);
                                             }
                                             skipped.push(proposal.clone());
@@ -710,13 +710,13 @@ impl Analyzer {
                                     .await
                                     {
                                         Ok(ddl::DdlOutcome::Applied) => {
-                                            if let Some(p) = profile.as_deref_mut() {
+                                            if let Some(p) = profile.as_mut() {
                                                 p.add_ddl(&t_ddl);
                                             }
                                             applied.push(proposal.clone());
                                         }
                                         Ok(ddl::DdlOutcome::Skipped) => {
-                                            if let Some(p) = profile.as_deref_mut() {
+                                            if let Some(p) = profile.as_mut() {
                                                 p.add_ddl(&t_ddl);
                                             }
                                             skipped.push(proposal.clone());
@@ -747,7 +747,7 @@ impl Analyzer {
                                     .await
                                     {
                                         Ok(ddl::DdlOutcome::Applied) => {
-                                            if let Some(p) = profile.as_deref_mut() {
+                                            if let Some(p) = profile.as_mut() {
                                                 p.add_ddl(&t_ddl);
                                             }
                                             applied.push(proposal.clone());
@@ -755,7 +755,7 @@ impl Analyzer {
                                         Ok(ddl::DdlOutcome::Skipped) => {
                                             // REINDEX has no IF EXISTS: in practice
                                             // this branch is never reached.
-                                            if let Some(p) = profile.as_deref_mut() {
+                                            if let Some(p) = profile.as_mut() {
                                                 p.add_ddl(&t_ddl);
                                             }
                                             skipped.push(proposal.clone());
@@ -768,7 +768,7 @@ impl Analyzer {
                     }
                 }
                 Err(e) => {
-                    if let Some(p) = profile.as_deref_mut() {
+                    if let Some(p) = profile.as_mut() {
                         p.add_laya_decision(&t);
                     }
                     warn!(
@@ -779,7 +779,7 @@ impl Analyzer {
             }
         }
 
-        if let Some(p) = profile.as_deref_mut() {
+        if let Some(p) = profile.as_mut() {
             p.set_ddl_counts(applied.len() as u32, skipped.len() as u32);
         }
 

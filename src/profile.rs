@@ -200,10 +200,16 @@ mod tests {
 
         let json = serde_json::to_string(&p).expect("profile must serialize");
         // dry-run: no Laya call at all → deep_health absent (None), 0 decisions.
-        assert!(!json.contains("laya_deep_health_ms"), "no deep_health in dry-run: {json}");
+        assert!(
+            !json.contains("laya_deep_health_ms"),
+            "no deep_health in dry-run: {json}"
+        );
         assert!(json.contains(r#""laya_decisions":0"#));
         assert!(json.contains(r#""dry_run":true"#));
-        assert!(json.contains(r#""unused_ms"#), "the analysis layers must be present");
+        assert!(
+            json.contains(r#""unused_ms"#),
+            "the analysis layers must be present"
+        );
     }
 
     #[test]
@@ -212,7 +218,10 @@ mod tests {
         // from a 0.0 ms layer: `null`, not `0.0`.
         let p = CycleProfile::new(false);
         let json = serde_json::to_string(&p).expect("profile must serialize");
-        assert!(!json.contains("unused_ms"), "unset layer must be omitted: {json}");
+        assert!(
+            !json.contains("unused_ms"),
+            "unset layer must be omitted: {json}"
+        );
         assert!(!json.contains("fragmentation_ms"));
         assert!(!json.contains("sargable_ms"));
     }
