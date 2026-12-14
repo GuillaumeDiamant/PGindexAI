@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Per-cycle performance profile (`--profile`) and bench.**
+  `pgindexai run --profile` (opt-in — zero overhead when off) emits one JSON
+  line per cycle on the tracing target `pgindexai.profile`: timings (ms) for
+  each analysis layer (`unused`, `fragmentation`, `sargable`,
+  `analysis_ms`), the Laya calls (`deep_health` + one `decision` per
+  proposal, total and average duration per call), the DDLs
+  (`ddl_applied`, `ddl_skipped`, `ddl_ms`) and the total cycle time
+  (`total_ms`). `sql/bench_profile.sh` runs N cycles (default 7) and
+  aggregates them into a mean/min/max report per layer, the average duration
+  of a Laya call, and the DDL totals; `--dry-run` (analysis only) and
+  `--verbose` (each cycle's raw output teed to the screen) are accepted in
+  any argument order, the config is auto-detected when omitted
+  (`/etc/PGindexAI/`, `~/.config/PGindexAI/`, the repo's `config/`), and raw
+  cycle logs are kept in `sql/bench_profile.log` (gitignored, overwritten
+  each run). `sql/rerun_demo.sh --bench[=N]` chains the demo reset and the
+  bench in one call — the bench is only meaningful right after a reset,
+  because a converged demo yields 0 proposals (empty Laya/DDL rows).
+
 ## [0.4.6] - 2026-12-13
 
 ### Added

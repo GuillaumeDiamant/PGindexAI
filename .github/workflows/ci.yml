@@ -56,4 +56,4 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck
-          shellcheck -S warning install.sh uninstall.sh sql/rerun_demo.sh
+          shellcheck -S warning install.sh uninstall.sh sql/rerun_demo.sh sql/bench_profile.sh

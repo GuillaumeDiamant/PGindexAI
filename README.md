@@ -632,6 +632,7 @@ pgindexai run --dry-run
 | `daemon` | Continuous analysis loop (default, 60s cycle) |
 | `run` | Runs a single cycle and exits |
 | `run --dry-run` | Analysis and display **only** (no side effects) |
+| `run --profile` | Emits one JSON line per cycle with the per-layer timings, Laya calls and DDLs — aggregated by `sql/bench_profile.sh` |
 
 ### Environment variables
 
@@ -682,7 +683,8 @@ Verbosity levels:
 
 A self-contained demo schema + workload is provided in [`sql/`](sql/README.md) —
 **see `sql/README.md` for the full testing guide** (dry-run, real run, DDL
-verification, triggering the fragmentation detector, reset).
+verification, triggering the fragmentation detector, reset, per-cycle
+performance bench).
 
 Quick start (analysis only, no DDL):
 
@@ -753,7 +755,9 @@ pgindexai/
 │   └── laya.service         # Laya server unit (reference; deployed by install.sh)
 ├── sql/
 │   ├── demo_schema.sql     # Demo schema (7 tables, 25 indexes)
-│   └── demo_workload.sql   # Test workload (9 phases)
+│   ├── demo_workload.sql   # Test workload (9 phases)
+│   ├── rerun_demo.sh       # Demo reset + replay (--bench[=N]: then the bench)
+│   └── bench_profile.sh    # Per-cycle performance bench (--profile aggregation)
 ├── .github/
 │   └── workflows/
 │       └── ci.yml          # CI: fmt, clippy, test, shellcheck

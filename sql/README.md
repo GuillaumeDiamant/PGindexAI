@@ -11,7 +11,8 @@ required. Everything here is safe to run repeatedly: it creates its own
 |--------------------|--------------|
 | `demo_schema.sql`  | Creates the `pgindexai_demo` database, **7 tables** (≈ 782k rows — including the GIN/GIST candidates `events` and `bookings`) and **25 indexes** (26 after the workload adds one), and enables `pg_stat_statements` + `pgstattuple`. |
 | `demo_workload.sql`| **9 phases** of realistic queries + heavy DML that put the 3 detectors in a position to find something, including a **GIN/GIST workload** (jsonb containment, array overlap, range containment). |
-| `rerun_demo.sh`    | **Reset + replay** after a previous install: drops `pgindexai_demo`, rebuilds it and replays the workload in one command — a thin wrapper for `install.sh --rebuild-demo` (see [Resetting the demo](#resetting-the-demo-start-over)). |
+| `rerun_demo.sh`    | **Reset + replay** after a previous install: drops `pgindexai_demo`, rebuilds it and replays the workload in one command — a thin wrapper for `install.sh --rebuild-demo`; `--bench[=N]` also runs the performance bench right after the reset (see [Resetting the demo](#resetting-the-demo-start-over), [Benching a cycle](#benching-a-cycle-performance-breakdown)). |
+| `bench_profile.sh` | **Performance bench**: runs N `pgindexai run --profile` cycles (default 7) and aggregates them — mean/min/max per analysis layer, average duration of a Laya call, DDLs (see [Benching a cycle](#benching-a-cycle-performance-breakdown)). |
 | `pgindexai.test.yaml` | Ready-to-use test config (peer-auth `postgres` user, lowered thresholds, no log file). |
 
 ## What the demo lets you verify
@@ -439,7 +440,9 @@ One command does the whole job (works from anywhere in the repo):
 ./install.sh --rebuild-demo
 ```
 
-(`sql/rerun_demo.sh` is a thin wrapper around it — both do the same thing.)
+(`sql/rerun_demo.sh` is a thin wrapper around it; `sql/rerun_demo.sh --bench[=N]`
+chains the performance bench right after the reset — see
+[Benching a cycle](#benching-a-cycle-performance-breakdown).)
 
 It disconnects the sessions attached to `pgindexai_demo` (else the DROP is
 blocked), drops the database, rebuilds it (`demo_schema.sql`) and replays the
@@ -505,6 +508,40 @@ END
 > Step 3 is the easy one to forget: without `GRANT CREATE ON SCHEMA public`
 > AND table/index ownership, the daemon cannot CREATE/DROP INDEX (SQLSTATE
 > 42501). `--rebuild-demo` does all three steps for you — prefer it.
+
+---
+
+## Benching a cycle (performance breakdown)
+
+`bench_profile.sh` measures a full cycle layer by layer: the 3 analysis
+layers (unused / fragmentation / SARGable), the Laya calls (`deep_health` +
+one `decision` per proposal, with the **average duration of a Laya call**),
+the DDLs, and the total cycle time. It runs N cycles of
+`pgindexai run --profile` (default **7**, the reference bench) and aggregates
+the one-line JSON profiles (tracing target `pgindexai.profile`) into a
+mean/min/max report.
+
+```bash
+# ONE command: reset the demo, then bench 7 cycles
+./rerun_demo.sh --bench            # or: ./rerun_demo.sh --bench=10
+
+# bench only (the demo must have been reset just before)
+./bench_profile.sh 7
+```
+
+- **Reset first.** The bench is only meaningful right after a demo reset:
+  the analysis layers need fresh proposals to work on. On a converged demo
+  (proposals already applied) the layers find nothing, so the Laya/DDL rows
+  stay empty and the report measures the SQL analysis part only.
+- `--dry-run` isolates the 3 analysis layers (no Laya, no DDL — the
+  corresponding report rows stay null).
+- `--verbose` tees each cycle's raw output to the screen in real time.
+- Raw cycle logs are kept in **`sql/bench_profile.log`** (gitignored,
+  overwritten each run) for re-examination; the report goes to stdout.
+- The config is auto-detected when not passed as an argument:
+  `/etc/PGindexAI/PGindexAI.yaml`, `~/.config/PGindexAI/PGindexAI.yaml`,
+  then the repo's `config/PGindexAI.yaml`. Arguments (N, config path,
+  `--dry-run`, `--verbose`) are accepted in any order.
 
 ---
 
