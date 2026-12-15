@@ -260,20 +260,22 @@ ddl_bits = f"{applied} appliqué(s)" + (f", {skipped} no-op" if skipped else "")
 
 # Une ligne par étape du pipeline, dans l'ordre d'exécution réel —
 # toutes les valeurs sont des MOYENNES PAR CYCLE (somme sur le bench / n),
-# et le libellé dit sur combien de cycles l'étape s'est produite.
+# le libellé dit sur combien de cycles l'étape s'est produite, et la
+# colonne moteur précise l'activité : PostgreSQL pur (requêtes d'analyse et
+# DDL exécutés côté serveur) ou Laya (inférence du modèle).
 steps = [
-    ("1. détection des index inutiles", step_avg("unused_ms")),
-    ("2. détection de la fragmentation", step_avg("fragmentation_ms")),
-    ("3. détection de colonnes à indexer", step_avg("sargable_ms")),
-    (f"4. canari Laya ({dh_calls} cycle(s) sur {n})",
+    ("1. détection des index inutiles", "PostgreSQL", step_avg("unused_ms")),
+    ("2. détection de la fragmentation", "PostgreSQL", step_avg("fragmentation_ms")),
+    ("3. détection de colonnes à indexer", "PostgreSQL", step_avg("sargable_ms")),
+    (f"4. canari Laya ({dh_calls} cycle(s) sur {n})", "Laya",
      total("laya_deep_health_ms") / n),
-    (f"5. décisions Laya ({dec_total} appel(s) sur {n} cycles)",
+    (f"5. décisions Laya ({dec_total} appel(s) sur {n} cycles)", "Laya",
      total("laya_decision_ms") / n),
-    (f"6. application des DDL ({ddl_bits})", total("ddl_ms") / n),
+    (f"6. application des DDL ({ddl_bits})", "PostgreSQL", total("ddl_ms") / n),
 ]
 
 total_avg = total("total_ms") / n
-max_ms = max((ms for _, ms in steps if ms), default=0.0)
+max_ms = max((ms for _, _, ms in steps if ms), default=0.0)
 
 def bar(ms):
     if not ms or max_ms <= 0:
@@ -286,13 +288,13 @@ print(f"cycles analysés : {n}" + (f" (dont {dry} dry-run)" if dry else ""))
 print()
 print(f"DÉCOUPAGE D'UN CYCLE — moyennes par cycle sur {n} cycle(s)")
 print(rule)
-for label, ms in steps:
+for label, tag, ms in steps:
     if ms is None:
-        print(f" {label:<{W}} — (couche désactivée)")
+        print(f" {label:<{W}} {tag:<12} — (couche désactivée)")
     else:
-        print(f" {label:<{W}} {ms:>9.1f} ms/cycle   {bar(ms)}")
+        print(f" {label:<{W}} {tag:<12} {ms:>9.1f} ms/cycle   {bar(ms)}")
 print(rule)
-print(f" {'MOYENNE PAR CYCLE':<{W}} {total_avg:>9.1f} ms/cycle")
+print(f" {'MOYENNE PAR CYCLE':<{W}} {'':<12} {total_avg:>9.1f} ms/cycle")
 PY
 else
   # Fallback sans python3 : les lignes brutes, à agrèger à la main.

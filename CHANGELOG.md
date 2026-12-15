@@ -21,8 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The bench report is now a single per-step table** (« DÉCOUPAGE D'UN
   CYCLE »): the 3 detectors, the Laya canary, the Laya decisions and the
   DDLs, in pipeline order, each as a **per-cycle average** (sum over the
-  bench ÷ N) with a proportional bar and the number of cycles the step ran
-  on — replacing the former per-layer mean/min/max table and the separate
+  bench ÷ N) with a proportional bar, the number of cycles the step ran on,
+  and the engine that pays for the time (**PostgreSQL** for the analysis
+  queries and the server-side DDLs, **Laya** for the canary and decisions)
+  — replacing the former per-layer mean/min/max table and the separate
   Laya/DDL sections.
 
 ## [0.4.7] - 2026-12-14

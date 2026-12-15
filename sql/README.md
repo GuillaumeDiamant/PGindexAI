@@ -513,23 +513,37 @@ END
 
 ## Benching a cycle (performance breakdown)
 
-`bench_profile.sh` measures a full cycle layer by layer: the 3 analysis
-layers (unused / fragmentation / SARGable), the Laya calls (`deep_health` +
-one `decision` per proposal, with the **average duration of a Laya call**),
-the DDLs, and the total cycle time. It runs N cycles of
-`pgindexai run --profile` (default **7**, the reference bench) and aggregates
-the one-line JSON profiles (tracing target `pgindexai.profile`) into a
-mean/min/max report.
+`bench_profile.sh` measures a full cycle step by step. It runs N cycles of
+`pgindexai run --profile` (default **7**, the reference bench), aggregates
+the one-line JSON profiles (tracing target `pgindexai.profile`) and prints
+a single table in pipeline order — the 3 detectors, the Laya canary, the
+Laya decisions (one `decision` per proposal), and the DDLs — each as a
+**per-cycle average** (sum over the bench ÷ N) with a proportional bar:
 
-Because Laya is called **once per proposal**, the report attributes the Laya
-and DDL weight to each layer: proposals detected → Laya calls → ms, per
-unused / fragmentation / SARGable row (the profile JSON carries the same
-breakdown as `unused_cost` / `fragmentation_cost` / `sargable_cost` — a
-proposal's action identifies its source layer: `DROP INDEX` → unused,
-`REINDEX` → fragmentation, `CREATE INDEX` → SARGable). `deep_health` is
-shown separately: it is a once-per-cycle canary, not per-proposal. Logs
-produced before this breakdown existed are still aggregated, with the
-layer totals only.
+```text
+DÉCOUPAGE D'UN CYCLE — moyennes par cycle sur 7 cycle(s)
+----------------------------------------------------------------------
+ 1. détection des index inutiles                      PostgreSQL    0.7 ms/cycle
+ 2. détection de la fragmentation                     PostgreSQL   20.8 ms/cycle
+ 3. détection de colonnes à indexer                   PostgreSQL   25.4 ms/cycle
+ 4. canari Laya (1 cycle(s) sur 7)                    Laya          2.7 ms/cycle
+ 5. décisions Laya (7 appel(s) sur 7 cycles)          Laya         21.7 ms/cycle
+ 6. application des DDL (7 appliqué(s))               PostgreSQL   71.6 ms/cycle
+----------------------------------------------------------------------
+ MOYENNE PAR CYCLE                                                        143 ms/cycle
+```
+
+The **engine column** marks which activity pays for the time: pure
+PostgreSQL (analysis queries and the DDLs executed server-side) or Laya
+inference (canary + decisions) — the Laya rows are the only ones where a
+GPU changes the result. The detection steps run on every cycle; the
+Laya/DDL rows only on the cycles that produced proposals, and their label
+says over how many cycles the calls happened (a fresh demo converges on
+cycle 1, so its Laya/DDL time is spread over all N cycles).
+
+The raw JSON profiles keep the full detail for programmatic use, including
+the per-layer Laya/DDL rows (`unused_cost` / `fragmentation_cost` /
+`sargable_cost` — a proposal's action identifies its source layer).
 
 The report starts with an **environment block** (also written at the top of
 `sql/bench_profile.log`): the Laya inference method queried on Laya's
