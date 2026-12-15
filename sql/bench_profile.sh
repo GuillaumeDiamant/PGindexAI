@@ -183,15 +183,13 @@ run_cycle() {
   fi
 }
 
-for i in $(seq 1 "$N"); do
-  printf 'cycle %2d/%d ... ' "$i" "$N"
-  if run_cycle; then
-    echo "ok"
-  else
-    echo "échec (continuation)"
-  fi
+# Pas d'énumération cycle par cycle : le bench se déroule en silence, seul
+# un échec est signalé (la continuation est de toute façon la politique).
+FAILURES=0
+for _ in $(seq 1 "$N"); do
+  run_cycle || FAILURES=$((FAILURES + 1))
 done
-echo
+[ "$FAILURES" -eq 0 ] || echo "attention : $FAILURES cycle(s) en échec (continuation)"
 
 if command -v python3 >/dev/null 2>&1; then
   python3 - "$LOG" <<'PY'
