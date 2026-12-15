@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # bench_profile.sh — décomposition du temps d'un cycle PGindexAI, étape par
-# étape (3 détecteurs, canari Laya, décisions Laya, DDL), en moyennes par
+# étape (3 détecteurs, signal de vie Laya, décisions Laya, DDL), en moyennes par
 # cycle.
 #
 # Lance N cycles complets (`pgindexai run --profile`, Laya + DDL réels) et
@@ -265,7 +265,7 @@ steps = [
     ("1. détection des index inutiles", "PostgreSQL", step_avg("unused_ms")),
     ("2. détection de la fragmentation", "PostgreSQL", step_avg("fragmentation_ms")),
     ("3. détection de colonnes à indexer", "PostgreSQL", step_avg("sargable_ms")),
-    (f"4. canari Laya ({dh_calls} cycle(s) sur {n})", "Laya",
+    (f"4. signal de vie Laya ({dh_calls} cycle(s) sur {n})", "Laya",
      total("laya_deep_health_ms") / n),
     (f"5. décisions Laya ({dec_total} appel(s) sur {n} cycles)", "Laya",
      total("laya_decision_ms") / n),

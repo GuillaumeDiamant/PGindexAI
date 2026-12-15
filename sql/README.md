@@ -12,7 +12,7 @@ required. Everything here is safe to run repeatedly: it creates its own
 | `demo_schema.sql`  | Creates the `pgindexai_demo` database, **7 tables** (≈ 782k rows — including the GIN/GIST candidates `events` and `bookings`) and **25 indexes** (26 after the workload adds one), and enables `pg_stat_statements` + `pgstattuple`. |
 | `demo_workload.sql`| **9 phases** of realistic queries + heavy DML that put the 3 detectors in a position to find something, including a **GIN/GIST workload** (jsonb containment, array overlap, range containment). |
 | `rerun_demo.sh`    | **Reset + replay** after a previous install: drops `pgindexai_demo`, rebuilds it and replays the workload in one command — a thin wrapper for `install.sh --rebuild-demo`; `--bench[=N]` also runs the performance bench right after the reset (see [Resetting the demo](#resetting-the-demo-start-over), [Benching a cycle](#benching-a-cycle-performance-breakdown)). |
-| `bench_profile.sh` | **Performance bench**: runs N `pgindexai run --profile` cycles (default 7) and prints a **per-step breakdown of a cycle** — the 3 detectors, the Laya canary, the Laya decisions and the DDLs, each as a per-cycle average with a proportional bar (see [Benching a cycle](#benching-a-cycle-performance-breakdown)). |
+| `bench_profile.sh` | **Performance bench**: runs N `pgindexai run --profile` cycles (default 7) and prints a **per-step breakdown of a cycle** — the 3 detectors, the Laya liveness check, the Laya decisions and the DDLs, each as a per-cycle average with a proportional bar (see [Benching a cycle](#benching-a-cycle-performance-breakdown)). |
 | `pgindexai.test.yaml` | Ready-to-use test config (peer-auth `postgres` user, lowered thresholds, no log file). |
 
 ## What the demo lets you verify
@@ -516,9 +516,10 @@ END
 `bench_profile.sh` measures a full cycle step by step. It runs N cycles of
 `pgindexai run --profile` (default **7**, the reference bench), aggregates
 the one-line JSON profiles (tracing target `pgindexai.profile`) and prints
-a single table in pipeline order — the 3 detectors, the Laya canary, the
-Laya decisions (one `decision` per proposal), and the DDLs — each as a
-**per-cycle average** (sum over the bench ÷ N) with a proportional bar:
+a single table in pipeline order — the 3 detectors, the Laya liveness
+check, the Laya decisions (one `decision` per proposal), and the DDLs —
+each as a **per-cycle average** (sum over the bench ÷ N) with a
+proportional bar:
 
 ```text
 DÉCOUPAGE D'UN CYCLE — moyennes par cycle sur 7 cycle(s)
@@ -526,7 +527,7 @@ DÉCOUPAGE D'UN CYCLE — moyennes par cycle sur 7 cycle(s)
  1. détection des index inutiles                      PostgreSQL    0.7 ms/cycle
  2. détection de la fragmentation                     PostgreSQL   20.8 ms/cycle
  3. détection de colonnes à indexer                   PostgreSQL   25.4 ms/cycle
- 4. canari Laya (1 cycle(s) sur 7)                    Laya          2.7 ms/cycle
+ 4. signal de vie Laya (1 cycle(s) sur 7)             Laya          2.7 ms/cycle
  5. décisions Laya (7 appel(s) sur 7 cycles)          Laya         21.7 ms/cycle
  6. application des DDL (7 appliqué(s))               PostgreSQL   71.6 ms/cycle
 ----------------------------------------------------------------------
@@ -535,7 +536,7 @@ DÉCOUPAGE D'UN CYCLE — moyennes par cycle sur 7 cycle(s)
 
 The **engine column** marks which activity pays for the time: pure
 PostgreSQL (analysis queries and the DDLs executed server-side) or Laya
-inference (canary + decisions) — the Laya rows are the only ones where a
+inference (liveness check + decisions) — the Laya rows are the only ones where a
 GPU changes the result. The detection steps run on every cycle; the
 Laya/DDL rows only on the cycles that produced proposals, and their label
 says over how many cycles the calls happened (a fresh demo converges on
