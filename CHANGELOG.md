@@ -37,6 +37,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when Laya reports one, otherwise the first `nvidia-smi` GPU, or the VGA/3D
   card via `lspci`).
 
+### Fixed
+
+- **Bench report: the `decision` line now reports the cycles that actually
+  ran Laya calls.** It was previously printed against the total number of
+  cycles analysed, so a demo converging on the first cycle read
+  `7 appel(s) sur 7 cycle(s)` — while all 7 calls happened in that one cycle
+  and the six following cycles made no Laya call at all. It now counts the
+  cycles with at least one `decision()` call (e.g. `7 appel(s) sur 1
+  cycle(s)`).
+
 ## [0.4.6] - 2026-12-13
 
 ### Added
