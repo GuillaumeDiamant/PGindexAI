@@ -12,7 +12,7 @@ required. Everything here is safe to run repeatedly: it creates its own
 | `demo_schema.sql`  | Creates the `pgindexai_demo` database, **7 tables** (≈ 782k rows — including the GIN/GIST candidates `events` and `bookings`) and **25 indexes** (26 after the workload adds one), and enables `pg_stat_statements` + `pgstattuple`. |
 | `demo_workload.sql`| **9 phases** of realistic queries + heavy DML that put the 3 detectors in a position to find something, including a **GIN/GIST workload** (jsonb containment, array overlap, range containment). |
 | `rerun_demo.sh`    | **Reset + replay** after a previous install: drops `pgindexai_demo`, rebuilds it and replays the workload in one command — a thin wrapper for `install.sh --rebuild-demo`; `--bench[=N]` also runs the performance bench right after the reset (see [Resetting the demo](#resetting-the-demo-start-over), [Benching a cycle](#benching-a-cycle-performance-breakdown)). |
-| `bench_profile.sh` | **Performance bench**: runs N `pgindexai run --profile` cycles (default 7) and aggregates them — mean/min/max per analysis layer, average duration of a Laya call, DDLs (see [Benching a cycle](#benching-a-cycle-performance-breakdown)). |
+| `bench_profile.sh` | **Performance bench**: runs N `pgindexai run --profile` cycles (default 7) and aggregates them — mean/min/max per analysis layer, **Laya and DDL weight per layer** (each proposal costs one Laya decision), average duration of a Laya call (see [Benching a cycle](#benching-a-cycle-performance-breakdown)). |
 | `pgindexai.test.yaml` | Ready-to-use test config (peer-auth `postgres` user, lowered thresholds, no log file). |
 
 ## What the demo lets you verify
@@ -520,6 +520,16 @@ the DDLs, and the total cycle time. It runs N cycles of
 `pgindexai run --profile` (default **7**, the reference bench) and aggregates
 the one-line JSON profiles (tracing target `pgindexai.profile`) into a
 mean/min/max report.
+
+Because Laya is called **once per proposal**, the report attributes the Laya
+and DDL weight to each layer: proposals detected → Laya calls → ms, per
+unused / fragmentation / SARGable row (the profile JSON carries the same
+breakdown as `unused_cost` / `fragmentation_cost` / `sargable_cost` — a
+proposal's action identifies its source layer: `DROP INDEX` → unused,
+`REINDEX` → fragmentation, `CREATE INDEX` → SARGable). `deep_health` is
+shown separately: it is a once-per-cycle canary, not per-proposal. Logs
+produced before this breakdown existed are still aggregated, with the
+layer totals only.
 
 The report starts with an **environment block** (also written at the top of
 `sql/bench_profile.log`): the Laya inference method queried on Laya's

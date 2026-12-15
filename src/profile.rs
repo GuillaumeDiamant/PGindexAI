@@ -22,6 +22,7 @@
 //! serialization per cycle. Negligible against a 60+ ms cycle. While
 //! disabled the parameter is `None` and nothing is measured.
 
+use crate::laya::DecisionAction;
 use serde::Serialize;
 use std::time::Instant;
 
@@ -29,6 +30,26 @@ use std::time::Instant;
 /// for sub-millisecond sections (a 0.4 ms SQL scan stays 0.4, not 0).
 fn round_ms(d: std::time::Duration) -> f64 {
     (d.as_secs_f64() * 10000.0).round() / 10.0
+}
+
+/// Per-layer weight of the Laya and DDL phases.
+///
+/// Each detector emits exactly one action kind — `DropIndex` (unused),
+/// `RebuildIndex` (fragmentation), `CreateIndex`/`CreateFilteredIndex`
+/// (sargable) — so a proposal's action identifies its source layer and
+/// its Laya/DDL cost can be attributed to it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct LayerCost {
+    /// Proposals produced by this layer (after the per-cycle cap).
+    pub proposals: u32,
+    /// `decision()` calls for them (failures included).
+    pub laya_calls: u32,
+    /// Wall time of those calls (ms).
+    pub laya_ms: f64,
+    /// DDL statements executed for them (applied + idempotent no-ops).
+    pub ddl: u32,
+    /// Wall time of those statements (ms).
+    pub ddl_ms: f64,
 }
 
 /// Profile of one analysis cycle.
@@ -53,6 +74,15 @@ pub struct CycleProfile {
     pub sargable_ms: Option<f64>,
     /// Sum of the enabled layers (the analysis phase as a whole).
     pub analysis_ms: f64,
+    /// Layer 1 Laya/DDL weight. `null` = layer disabled (cf. `unused_ms`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unused_cost: Option<LayerCost>,
+    /// Layer 2 Laya/DDL weight. `null` = layer disabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fragmentation_cost: Option<LayerCost>,
+    /// Layer 3 Laya/DDL weight. `null` = layer disabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sargable_cost: Option<LayerCost>,
     /// Laya `deep_health()` — one real decision payload over the pinned TLS
     /// channel. `null` = not called (dry-run / no proposals).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -84,6 +114,9 @@ impl CycleProfile {
             fragmentation_ms: None,
             sargable_ms: None,
             analysis_ms: 0.0,
+            unused_cost: None,
+            fragmentation_cost: None,
+            sargable_cost: None,
             laya_deep_health_ms: None,
             laya_decisions: 0,
             laya_decision_ms: 0.0,
@@ -100,6 +133,9 @@ impl CycleProfile {
         let ms = round_ms(start.elapsed());
         self.unused_ms = Some(ms);
         self.analysis_ms += ms;
+        // The layer ran: its Laya/DDL weight row starts at zero (so a
+        // 0-proposal run is distinguishable from a disabled layer = absent).
+        self.unused_cost = Some(LayerCost::default());
     }
 
     /// Layer 2 finished (fragmentation detection).
@@ -107,6 +143,7 @@ impl CycleProfile {
         let ms = round_ms(start.elapsed());
         self.fragmentation_ms = Some(ms);
         self.analysis_ms += ms;
+        self.fragmentation_cost = Some(LayerCost::default());
     }
 
     /// Layer 3 finished (missing SARGable-index detection).
@@ -114,6 +151,28 @@ impl CycleProfile {
         let ms = round_ms(start.elapsed());
         self.sargable_ms = Some(ms);
         self.analysis_ms += ms;
+        self.sargable_cost = Some(LayerCost::default());
+    }
+
+    /// The cost row of the layer that produced `action`
+    /// (each detector emits exactly one action kind).
+    fn layer(&mut self, action: DecisionAction) -> Option<&mut LayerCost> {
+        Some(match action {
+            DecisionAction::DropIndex => self.unused_cost.as_mut()?,
+            DecisionAction::RebuildIndex => self.fragmentation_cost.as_mut()?,
+            DecisionAction::CreateIndex | DecisionAction::CreateFilteredIndex => {
+                self.sargable_cost.as_mut()?
+            }
+            // Not a proposal action: nothing to attribute.
+            DecisionAction::Ignore => return None,
+        })
+    }
+
+    /// One more proposal attributed to the layer of `action`.
+    pub fn add_layer_proposal(&mut self, action: DecisionAction) {
+        if let Some(cost) = self.layer(action) {
+            cost.proposals += 1;
+        }
     }
 
     /// `deep_health()` finished.
@@ -121,16 +180,27 @@ impl CycleProfile {
         self.laya_deep_health_ms = Some(round_ms(start.elapsed()));
     }
 
-    /// One `decision()` finished (success or failure — both are Laya calls).
-    pub fn add_laya_decision(&mut self, start: &Instant) {
+    /// One `decision()` finished for a proposal of `action`
+    /// (success or failure — both are Laya calls).
+    pub fn add_laya_decision(&mut self, action: DecisionAction, start: &Instant) {
         self.laya_decisions += 1;
-        self.laya_decision_ms += round_ms(start.elapsed());
+        let ms = round_ms(start.elapsed());
+        self.laya_decision_ms += ms;
         self.laya_decision_avg_ms = self.laya_decision_ms / self.laya_decisions as f64;
+        if let Some(cost) = self.layer(action) {
+            cost.laya_calls += 1;
+            cost.laya_ms += ms;
+        }
     }
 
-    /// One `ddl::execute_*` finished.
-    pub fn add_ddl(&mut self, start: &Instant) {
-        self.ddl_ms += round_ms(start.elapsed());
+    /// One `ddl::execute_*` finished for a proposal of `action`.
+    pub fn add_ddl(&mut self, action: DecisionAction, start: &Instant) {
+        let ms = round_ms(start.elapsed());
+        self.ddl_ms += ms;
+        if let Some(cost) = self.layer(action) {
+            cost.ddl += 1;
+            cost.ddl_ms += ms;
+        }
     }
 
     /// Apply phase finished: final applied / skipped (no-op) counts.
@@ -173,9 +243,9 @@ mod tests {
         p.set_fragmentation(&Instant::now());
         p.set_sargable(&Instant::now());
         p.set_laya_deep_health(&Instant::now());
-        p.add_laya_decision(&Instant::now());
-        p.add_laya_decision(&Instant::now());
-        p.add_ddl(&Instant::now());
+        p.add_laya_decision(DecisionAction::DropIndex, &Instant::now());
+        p.add_laya_decision(DecisionAction::CreateIndex, &Instant::now());
+        p.add_ddl(DecisionAction::DropIndex, &Instant::now());
         p.set_ddl_counts(1, 0);
         p.finish(&Instant::now(), 2);
 
@@ -190,6 +260,65 @@ mod tests {
             json.contains(r#""laya_deep_health_ms"#),
             "deep_health must be present when called"
         );
+    }
+
+    #[test]
+    fn test_layer_cost_attribution_follows_the_action() {
+        let mut p = CycleProfile::new(false);
+        p.set_unused(&Instant::now());
+        p.set_fragmentation(&Instant::now());
+        p.set_sargable(&Instant::now());
+
+        // 1 unused + 1 fragmentation + 2 sargable proposals, one decision()
+        // each (2 of them applied to a DDL).
+        p.add_layer_proposal(DecisionAction::DropIndex);
+        p.add_layer_proposal(DecisionAction::RebuildIndex);
+        p.add_layer_proposal(DecisionAction::CreateIndex);
+        p.add_layer_proposal(DecisionAction::CreateFilteredIndex);
+        p.add_laya_decision(DecisionAction::DropIndex, &Instant::now());
+        p.add_laya_decision(DecisionAction::RebuildIndex, &Instant::now());
+        p.add_laya_decision(DecisionAction::CreateIndex, &Instant::now());
+        p.add_laya_decision(DecisionAction::CreateFilteredIndex, &Instant::now());
+        p.add_ddl(DecisionAction::DropIndex, &Instant::now());
+        p.add_ddl(DecisionAction::CreateFilteredIndex, &Instant::now());
+
+        let unused = p.unused_cost.expect("layer ran");
+        assert_eq!(
+            unused,
+            LayerCost {
+                proposals: 1,
+                laya_calls: 1,
+                laya_ms: 0.0,
+                ddl: 1,
+                ddl_ms: 0.0
+            }
+        );
+        let frag = p.fragmentation_cost.expect("layer ran");
+        assert_eq!(frag.proposals, 1);
+        assert_eq!(frag.laya_calls, 1);
+        assert_eq!(frag.ddl, 0);
+        let sarg = p.sargable_cost.expect("layer ran");
+        assert_eq!(sarg.proposals, 2);
+        assert_eq!(sarg.laya_calls, 2);
+        assert_eq!(sarg.ddl, 1);
+
+        // The per-layer totals must stay consistent with the cycle totals.
+        let json = serde_json::to_string(&p).expect("profile must serialize");
+        assert!(
+            json.contains(r#""laya_decisions":4"#)
+                && json.contains(r#""unused_cost":{"proposals":1,"laya_calls":1,"laya_ms":0.0,"ddl":1,"ddl_ms":0.0}"#),
+            "per-layer cost must serialize: {json}"
+        );
+    }
+
+    #[test]
+    fn test_unknown_action_is_not_attributed() {
+        let mut p = CycleProfile::new(false);
+        p.set_unused(&Instant::now());
+        p.add_laya_decision(DecisionAction::Ignore, &Instant::now());
+        assert_eq!(p.laya_decisions, 1, "the call is counted globally");
+        let unused = p.unused_cost.expect("layer ran");
+        assert_eq!(unused.laya_calls, 0, "but not attributed to any layer");
     }
 
     #[test]
@@ -224,5 +353,11 @@ mod tests {
         );
         assert!(!json.contains("fragmentation_ms"));
         assert!(!json.contains("sargable_ms"));
+        assert!(
+            !json.contains("unused_cost")
+                && !json.contains("fragmentation_cost")
+                && !json.contains("sargable_cost"),
+            "a disabled layer's cost must be omitted (absent, not zero): {json}"
+        );
     }
 }

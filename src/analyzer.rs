@@ -118,6 +118,14 @@ impl Analyzer {
             proposals.truncate(cap as usize);
         }
 
+        // Attribute the proposals (post-cap) to their source layer: each
+        // detector emits exactly one action kind, so the action is the layer.
+        if let Some(p) = profile.as_mut() {
+            for proposal in &proposals {
+                p.add_layer_proposal(proposal.action);
+            }
+        }
+
         debug!(
             "Analysis cycle complete: {} proposals generated",
             proposals.len()
@@ -583,7 +591,7 @@ impl Analyzer {
             match self.laya.decision(&payload).await {
                 Ok(response) => {
                     if let Some(p) = profile.as_mut() {
-                        p.add_laya_decision(&t);
+                        p.add_laya_decision(proposal.action, &t);
                     }
                     let choice = response.answers.action.choice;
                     let confidence = response.answers.action.confidence;
@@ -677,13 +685,13 @@ impl Analyzer {
                                     {
                                         Ok(ddl::DdlOutcome::Applied) => {
                                             if let Some(p) = profile.as_mut() {
-                                                p.add_ddl(&t_ddl);
+                                                p.add_ddl(proposal.action, &t_ddl);
                                             }
                                             applied.push(proposal.clone());
                                         }
                                         Ok(ddl::DdlOutcome::Skipped) => {
                                             if let Some(p) = profile.as_mut() {
-                                                p.add_ddl(&t_ddl);
+                                                p.add_ddl(proposal.action, &t_ddl);
                                             }
                                             skipped.push(proposal.clone());
                                         }
@@ -711,13 +719,13 @@ impl Analyzer {
                                     {
                                         Ok(ddl::DdlOutcome::Applied) => {
                                             if let Some(p) = profile.as_mut() {
-                                                p.add_ddl(&t_ddl);
+                                                p.add_ddl(proposal.action, &t_ddl);
                                             }
                                             applied.push(proposal.clone());
                                         }
                                         Ok(ddl::DdlOutcome::Skipped) => {
                                             if let Some(p) = profile.as_mut() {
-                                                p.add_ddl(&t_ddl);
+                                                p.add_ddl(proposal.action, &t_ddl);
                                             }
                                             skipped.push(proposal.clone());
                                         }
@@ -748,7 +756,7 @@ impl Analyzer {
                                     {
                                         Ok(ddl::DdlOutcome::Applied) => {
                                             if let Some(p) = profile.as_mut() {
-                                                p.add_ddl(&t_ddl);
+                                                p.add_ddl(proposal.action, &t_ddl);
                                             }
                                             applied.push(proposal.clone());
                                         }
@@ -756,7 +764,7 @@ impl Analyzer {
                                             // REINDEX has no IF EXISTS: in practice
                                             // this branch is never reached.
                                             if let Some(p) = profile.as_mut() {
-                                                p.add_ddl(&t_ddl);
+                                                p.add_ddl(proposal.action, &t_ddl);
                                             }
                                             skipped.push(proposal.clone());
                                         }
@@ -769,7 +777,7 @@ impl Analyzer {
                 }
                 Err(e) => {
                     if let Some(p) = profile.as_mut() {
-                        p.add_laya_decision(&t);
+                        p.add_laya_decision(proposal.action, &t);
                     }
                     warn!(
                         "Laya decision failed: {} — proposal skipped (no fallback)",

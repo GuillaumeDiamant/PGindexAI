@@ -262,34 +262,71 @@ row("  1. unused", stats("unused_ms"))
 row("  2. fragmentation", stats("fragmentation_ms"))
 row("  3. sargable", stats("sargable_ms"))
 row("  somme (analysis_ms)", stats("analysis_ms"))
-print("-" * 72)
-dh = stats("laya_deep_health_ms")
-print(f"{'LAYA':<32}")
-row("  deep_health (appels)", dh)
+LAYERS = [
+    ("  1. unused", "unused_cost"),
+    ("  2. fragmentation", "fragmentation_cost"),
+    ("  3. sargable", "sargable_cost"),
+]
+
+def layer_totals(key):
+    # Aggregate the per-layer cost rows (absent in pre-0.4.8 logs).
+    props = calls = ddl = 0
+    lms = dms = 0.0
+    for p in profiles:
+        c = p.get(key)
+        if not isinstance(c, dict):
+            continue
+        props += c.get("proposals", 0)
+        calls += c.get("laya_calls", 0)
+        lms += c.get("laya_ms", 0.0)
+        ddl += c.get("ddl", 0)
+        dms += c.get("ddl_ms", 0.0)
+    return props, calls, lms, ddl, dms
+
+has_cost = any(isinstance(p.get(key), dict) for p in profiles for _, key in LAYERS)
+
 dec_total = sum(p.get("laya_decisions", 0) for p in profiles)
 dec_ms = sum(p.get("laya_decision_ms", 0.0) for p in profiles)
-# deep_health EST un appel Laya (decision() réutilisée) : on le compte
-# dans la durée moyenne par appel.
 dh_calls = sum(1 for p in profiles if p.get("laya_deep_health_ms") is not None)
 dh_ms = sum(p["laya_deep_health_ms"] for p in profiles
             if isinstance(p.get("laya_deep_health_ms"), (int, float)))
+# deep_health EST un appel Laya (decision() réutilisée) : on le compte
+# dans la durée moyenne par appel.
 laya_calls = dec_total + dh_calls
 laya_ms = dec_ms + dh_ms
-avg_call = (laya_ms / laya_calls) if laya_calls else None
-if avg_call is None:
-    print(f"  decision (appels): 0 sur {n} cycle(s)")
-    print(f"  DURÉE MOYENNE / APPEL LAYA : — (aucun appel)")
+
+print("-" * 72)
+print(f"{'LAYA (1 decision() par proposition)':<32}")
+if has_cost:
+    for label, key in LAYERS:
+        props, calls, lms, _ddl, _dms = layer_totals(key)
+        per = f" — {lms / calls:.1f} ms/appel" if calls else ""
+        print(f"{label:<32} {props} proposition(s) → {calls} appel(s), "
+              f"{lms:.1f} ms{per}")
 else:
+    # Log antérieur au détail par couche : l'agrégat seul.
     dec_cycles = sum(1 for p in profiles if p.get("laya_decisions", 0) > 0)
-    print(f"  decision : {dec_total} appel(s) sur {dec_cycles} cycle(s) — "
-          f"{dec_ms:.1f} ms au total")
-    print(f"  appels Laya au total : {laya_calls} "
-          f"(deep_health {dh_calls} + decision {dec_total}) — {laya_ms:.1f} ms")
-    print(f"  DURÉE MOYENNE / APPEL LAYA : {avg_call:.1f} ms")
+    if dec_total:
+        print(f"  decision : {dec_total} appel(s) sur {dec_cycles} cycle(s) — "
+              f"{dec_ms:.1f} ms")
+    else:
+        print(f"  decision : 0 appel sur {n} cycle(s)")
+print(f"{'  deep_health (canari de cycle)':<32} {dh_calls} appel(s), "
+      f"{dh_ms:.1f} ms")
+if laya_calls:
+    print(f"  TOTAL : {laya_calls} appel(s) (decision {dec_total} + "
+          f"deep_health {dh_calls}) — {laya_ms:.1f} ms — "
+          f"DURÉE MOYENNE / APPEL : {laya_ms / laya_calls:.1f} ms")
+else:
+    print("  TOTAL : 0 appel — DURÉE MOYENNE / APPEL : —")
 print("-" * 72)
 print(f"{'DDL':<32}")
 applied = sum(p.get("ddl_applied", 0) for p in profiles)
 skipped = sum(p.get("ddl_skipped", 0) for p in profiles)
+if has_cost:
+    for label, key in LAYERS:
+        _props, _calls, _lms, ddl, dms = layer_totals(key)
+        print(f"{label:<32} {ddl} DDL, {dms:.1f} ms")
 print(f"  exécutés : {applied} appliqué(s), {skipped} no-op (idempotent)")
 row("  ddl_ms", stats("ddl_ms"))
 print("-" * 72)
