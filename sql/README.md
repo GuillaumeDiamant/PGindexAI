@@ -12,7 +12,7 @@ required. Everything here is safe to run repeatedly: it creates its own
 | `demo_schema.sql`  | Creates the `pgindexai_demo` database, **7 tables** (≈ 782k rows — including the GIN/GIST candidates `events` and `bookings`) and **25 indexes** (26 after the workload adds one), and enables `pg_stat_statements` + `pgstattuple`. |
 | `demo_workload.sql`| **9 phases** of realistic queries + heavy DML that put the 3 detectors in a position to find something, including a **GIN/GIST workload** (jsonb containment, array overlap, range containment). |
 | `rerun_demo.sh`    | **Reset + replay** after a previous install: drops `pgindexai_demo`, rebuilds it and replays the workload in one command — a thin wrapper for `install.sh --rebuild-demo`; `--bench[=N]` also runs the performance bench right after the reset (see [Resetting the demo](#resetting-the-demo-start-over), [Benching a cycle](#benching-a-cycle-performance-breakdown)). |
-| `bench_profile.sh` | **Performance bench**: runs N `pgindexai run --profile` cycles (default 7) and aggregates them — mean/min/max per analysis layer, **Laya and DDL weight per layer** (each proposal costs one Laya decision), average duration of a Laya call (see [Benching a cycle](#benching-a-cycle-performance-breakdown)). |
+| `bench_profile.sh` | **Performance bench**: runs N `pgindexai run --profile` cycles (default 7) and prints a **per-step breakdown of a cycle** — the 3 detectors, the Laya canary, the Laya decisions and the DDLs, each as a per-cycle average with a proportional bar (see [Benching a cycle](#benching-a-cycle-performance-breakdown)). |
 | `pgindexai.test.yaml` | Ready-to-use test config (peer-auth `postgres` user, lowered thresholds, no log file). |
 
 ## What the demo lets you verify

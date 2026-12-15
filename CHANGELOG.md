@@ -9,17 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Per-layer Laya/DDL weight in the `--profile` cycle and the bench
-  report.** The `cycle_profile` line now carries `unused_cost`,
-  `fragmentation_cost` and `sargable_cost` (`proposals`, `laya_calls`,
-  `laya_ms`, `ddl`, `ddl_ms`): a proposal's action identifies its source
-  layer (`DROP INDEX` → unused, `REINDEX` → fragmentation,
-  `CREATE INDEX` → SARGable), so the Laya and DDL cost of each analysis
-  layer is attributable. The bench report now prints, per layer, the
-  proposals detected, the Laya calls and their ms (plus ms/call), and the
-  DDLs executed with their ms — `deep_health` is shown separately (a
-  once-per-cycle canary, not per-proposal). Logs produced before this
-  breakdown is present are still aggregated, with the layer totals only.
+- **Per-layer Laya/DDL weight in the `--profile` cycle.** The
+  `cycle_profile` line now carries `unused_cost`, `fragmentation_cost` and
+  `sargable_cost` (`proposals`, `laya_calls`, `laya_ms`, `ddl`, `ddl_ms`):
+  a proposal's action identifies its source layer (`DROP INDEX` → unused,
+  `REINDEX` → fragmentation, `CREATE INDEX` → SARGable), so the Laya and
+  DDL cost of each analysis layer is attributable in the raw JSON.
+
+### Changed
+
+- **The bench report is now a single per-step table** (« DÉCOUPAGE D'UN
+  CYCLE »): the 3 detectors, the Laya canary, the Laya decisions and the
+  DDLs, in pipeline order, each as a **per-cycle average** (sum over the
+  bench ÷ N) with a proportional bar and the number of cycles the step ran
+  on — replacing the former per-layer mean/min/max table and the separate
+  Laya/DDL sections.
 
 ## [0.4.7] - 2026-12-14
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# bench_profile.sh — breakdown de performance par couche/étape d'un cycle
-# PGindexAI, avec la durée moyenne d'un appel Laya.
+# bench_profile.sh — décomposition du temps d'un cycle PGindexAI, étape par
+# étape (3 détecteurs, canari Laya, décisions Laya, DDL), en moyennes par
+# cycle.
 #
 # Lance N cycles complets (`pgindexai run --profile`, Laya + DDL réels) et
 # agrège les lignes `"event":"cycle_profile"` (une par cycle, émises sur le
@@ -240,97 +241,58 @@ if n == 0:
 
 dry = sum(1 for p in profiles if p.get("dry_run"))
 
-def stats(field):
-    vals = sorted(p[field] for p in profiles if isinstance(p.get(field), (int, float)))
+def total(field):
+    """Somme du champ sur tout le bench (les null comptent pour 0)."""
+    return sum((p.get(field) or 0.0) for p in profiles)
+
+def step_avg(field):
+    """Moyenne par cycle ; None si l'étape n'est jamais mesurée (désactivée)."""
+    vals = [p[field] for p in profiles if isinstance(p.get(field), (int, float))]
     if not vals:
         return None
-    return vals[0], sum(vals) / len(vals), vals[-1], len(vals)
+    return sum(vals) / n
 
-def row(label, s):
-    if s is None:
-        print(f"{label:<32} {'—':>10} {'—':>10} {'—':>10} {'0':>7}")
-    else:
-        lo, mean, hi, k = s
-        print(f"{label:<32} {mean:>10.1f} {lo:>10.1f} {hi:>10.1f} {k:>7}")
+dh_calls = sum(1 for p in profiles if p.get("laya_deep_health_ms") is not None)
+dec_total = sum((p.get("laya_decisions") or 0) for p in profiles)
+applied = sum((p.get("ddl_applied") or 0) for p in profiles)
+skipped = sum((p.get("ddl_skipped") or 0) for p in profiles)
+ddl_bits = f"{applied} appliqué(s)" + (f", {skipped} no-op" if skipped else "")
 
-print(f"cycles analysés : {n}" + (f" (dont {dry} dry-run)" if dry else ""))
-print()
-print(f"{'couche / étape':<32} {'moyenne ms':>10} {'min ms':>10} {'max ms':>10} {'cycles':>7}")
-print("-" * 72)
-print(f"{'ANALYSE (3 couches)':<32}")
-row("  1. unused", stats("unused_ms"))
-row("  2. fragmentation", stats("fragmentation_ms"))
-row("  3. sargable", stats("sargable_ms"))
-row("  somme (analysis_ms)", stats("analysis_ms"))
-LAYERS = [
-    ("  1. unused", "unused_cost"),
-    ("  2. fragmentation", "fragmentation_cost"),
-    ("  3. sargable", "sargable_cost"),
+# Une ligne par étape du pipeline, dans l'ordre d'exécution réel —
+# toutes les valeurs sont des MOYENNES PAR CYCLE (somme sur le bench / n),
+# et le libellé dit sur combien de cycles l'étape s'est produite.
+steps = [
+    ("1. détection des index inutiles", step_avg("unused_ms")),
+    ("2. détection de la fragmentation", step_avg("fragmentation_ms")),
+    ("3. détection de colonnes à indexer", step_avg("sargable_ms")),
+    (f"4. canari Laya ({dh_calls} cycle(s) sur {n})",
+     total("laya_deep_health_ms") / n),
+    (f"5. décisions Laya ({dec_total} appel(s) sur {n} cycles)",
+     total("laya_decision_ms") / n),
+    (f"6. application des DDL ({ddl_bits})", total("ddl_ms") / n),
 ]
 
-def layer_totals(key):
-    # Aggregate the per-layer cost rows (absent in pre-0.4.8 logs).
-    props = calls = ddl = 0
-    lms = dms = 0.0
-    for p in profiles:
-        c = p.get(key)
-        if not isinstance(c, dict):
-            continue
-        props += c.get("proposals", 0)
-        calls += c.get("laya_calls", 0)
-        lms += c.get("laya_ms", 0.0)
-        ddl += c.get("ddl", 0)
-        dms += c.get("ddl_ms", 0.0)
-    return props, calls, lms, ddl, dms
+total_avg = total("total_ms") / n
+max_ms = max((ms for _, ms in steps if ms), default=0.0)
 
-has_cost = any(isinstance(p.get(key), dict) for p in profiles for _, key in LAYERS)
+def bar(ms):
+    if not ms or max_ms <= 0:
+        return ""
+    return "█" * max(1, round(ms / max_ms * 24))
 
-dec_total = sum(p.get("laya_decisions", 0) for p in profiles)
-dec_ms = sum(p.get("laya_decision_ms", 0.0) for p in profiles)
-dh_calls = sum(1 for p in profiles if p.get("laya_deep_health_ms") is not None)
-dh_ms = sum(p["laya_deep_health_ms"] for p in profiles
-            if isinstance(p.get("laya_deep_health_ms"), (int, float)))
-# deep_health EST un appel Laya (decision() réutilisée) : on le compte
-# dans la durée moyenne par appel.
-laya_calls = dec_total + dh_calls
-laya_ms = dec_ms + dh_ms
-
-print("-" * 72)
-print(f"{'LAYA (1 decision() par proposition)':<32}")
-if has_cost:
-    for label, key in LAYERS:
-        props, calls, lms, _ddl, _dms = layer_totals(key)
-        per = f" — {lms / calls:.1f} ms/appel" if calls else ""
-        print(f"{label:<32} {props} proposition(s) → {calls} appel(s), "
-              f"{lms:.1f} ms{per}")
-else:
-    # Log antérieur au détail par couche : l'agrégat seul.
-    dec_cycles = sum(1 for p in profiles if p.get("laya_decisions", 0) > 0)
-    if dec_total:
-        print(f"  decision : {dec_total} appel(s) sur {dec_cycles} cycle(s) — "
-              f"{dec_ms:.1f} ms")
+W = 52
+rule = "-" * 70
+print(f"cycles analysés : {n}" + (f" (dont {dry} dry-run)" if dry else ""))
+print()
+print(f"DÉCOUPAGE D'UN CYCLE — moyennes par cycle sur {n} cycle(s)")
+print(rule)
+for label, ms in steps:
+    if ms is None:
+        print(f" {label:<{W}} — (couche désactivée)")
     else:
-        print(f"  decision : 0 appel sur {n} cycle(s)")
-print(f"{'  deep_health (canari de cycle)':<32} {dh_calls} appel(s), "
-      f"{dh_ms:.1f} ms")
-if laya_calls:
-    print(f"  TOTAL : {laya_calls} appel(s) (decision {dec_total} + "
-          f"deep_health {dh_calls}) — {laya_ms:.1f} ms — "
-          f"DURÉE MOYENNE / APPEL : {laya_ms / laya_calls:.1f} ms")
-else:
-    print("  TOTAL : 0 appel — DURÉE MOYENNE / APPEL : —")
-print("-" * 72)
-print(f"{'DDL':<32}")
-applied = sum(p.get("ddl_applied", 0) for p in profiles)
-skipped = sum(p.get("ddl_skipped", 0) for p in profiles)
-if has_cost:
-    for label, key in LAYERS:
-        _props, _calls, _lms, ddl, dms = layer_totals(key)
-        print(f"{label:<32} {ddl} DDL, {dms:.1f} ms")
-print(f"  exécutés : {applied} appliqué(s), {skipped} no-op (idempotent)")
-row("  ddl_ms", stats("ddl_ms"))
-print("-" * 72)
-row("TOTAL CYCLE (total_ms)", stats("total_ms"))
+        print(f" {label:<{W}} {ms:>9.1f} ms/cycle   {bar(ms)}")
+print(rule)
+print(f" {'MOYENNE PAR CYCLE':<{W}} {total_avg:>9.1f} ms/cycle")
 PY
 else
   # Fallback sans python3 : les lignes brutes, à agrèger à la main.
