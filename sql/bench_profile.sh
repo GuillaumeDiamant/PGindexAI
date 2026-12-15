@@ -280,7 +280,8 @@ if avg_call is None:
     print(f"  decision (appels): 0 sur {n} cycle(s)")
     print(f"  DURÉE MOYENNE / APPEL LAYA : — (aucun appel)")
 else:
-    print(f"  decision : {dec_total} appel(s) sur {n} cycle(s) — "
+    dec_cycles = sum(1 for p in profiles if p.get("laya_decisions", 0) > 0)
+    print(f"  decision : {dec_total} appel(s) sur {dec_cycles} cycle(s) — "
           f"{dec_ms:.1f} ms au total")
     print(f"  appels Laya au total : {laya_calls} "
           f"(deep_health {dh_calls} + decision {dec_total}) — {laya_ms:.1f} ms")
