@@ -565,9 +565,10 @@ via `lspci`).
 - **Reset first.** The bench is only meaningful right after a demo reset:
   the analysis layers need fresh proposals to work on. On a converged demo
   (proposals already applied) the layers find nothing, so the Laya/DDL rows
-  stay empty and the report measures the SQL analysis part only.
+  stay at 0.0 ms/cycle (labelled `0 cycle(s) sur N`) and the report measures
+  the SQL analysis part only.
 - `--dry-run` isolates the 3 analysis layers (no Laya, no DDL — the
-  corresponding report rows stay null).
+  corresponding report rows stay at 0.0 ms/cycle).
 - `--verbose` tees each cycle's raw output to the screen in real time.
 - Raw cycle logs are kept in **`sql/bench_profile.log`** (gitignored,
   overwritten each run) for re-examination; the report goes to stdout.
