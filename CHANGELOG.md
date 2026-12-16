@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the analysis queries and the server-side DDLs, **Laya** for the liveness
   check and decisions) — replacing the former per-layer mean/min/max table
   and the separate Laya/DDL sections.
+- **The bench cycles run silently**: the former `cycle N/N … ok` line per
+  cycle is gone — a failed cycle is only reported as `attention : N
+  cycle(s) en échec (continuation)` right before the report (continuing
+  is the policy either way).
 
 ## [0.4.7] - 2026-12-14
 

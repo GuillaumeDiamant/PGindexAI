@@ -20,8 +20,8 @@
 #
 #   install.sh --rebuild-demo
 #
-# `--bench` runs the reset first (the bench only measures Laya + DDL when
-# the analysis layers have fresh proposals to work on), then:
+# `--bench` runs the reset first (the bench only exercises the Laya + DDL
+# steps when the analysis layers have fresh proposals to work on), then:
 #
 #   sql/bench_profile.sh [N]
 #

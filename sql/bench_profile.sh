@@ -22,14 +22,18 @@
 #   chemin-config chemin de PGindexAI.yaml. Si omis, les emplacements
 #                 usuels sont essayés : /etc/PGindexAI/PGindexAI.yaml,
 #                 ~/.config/PGindexAI/PGindexAI.yaml, config/ du repo
-#   --dry-run     cycles sans Laya ni DDL (les champs Laya/DDL du rapport
-#                 restent nuls — sert à isoler les 3 couches d'analyse)
+#   --dry-run     cycles sans Laya ni DDL (les lignes Laya/DDL du rapport
+#                 restent à 0.0 ms/cycle — sert à isoler les 3 détecteurs)
 #   --verbose     affiche aussi la sortie brute de chaque cycle en direct
 #                 sur l'écran (mode tee), au lieu de ne laisser que le rapport
 #
-# Le rapport commence par la méthode d'inférence détectée (GPU CUDA /
-# GPU Vulkan / CPU — interrogée sur le /health de Laya, via `laya.url` de
-# la config) et les caractéristiques de la machine (CPU, RAM, GPU).
+# Avant le rapport, le script affiche le binaire, la config et le nombre
+# de cycles, puis un bloc environnement : la méthode d'inférence détectée
+# (GPU CUDA / GPU Vulkan / CPU — interrogée sur le /health de Laya, via
+# `laya.url` de la config) et les caractéristiques de la machine (CPU,
+# RAM, GPU). Les N cycles s'exécutent ensuite en silence (un échec est
+# signalé, la continuation est la politique), le rapport se termine par
+# l'emplacement des logs bruts.
 #
 # Env :
 #   PGINDEXAI_BIN  force le binaire (défaut : target/release/pgindexai du

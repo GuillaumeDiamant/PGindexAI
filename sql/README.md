@@ -522,16 +522,18 @@ each as a **per-cycle average** (sum over the bench ÷ N) with a
 proportional bar:
 
 ```text
+cycles analysés : 7
+
 DÉCOUPAGE D'UN CYCLE — moyennes par cycle sur 7 cycle(s)
 ----------------------------------------------------------------------
- 1. détection des index inutiles                      PostgreSQL    0.7 ms/cycle
- 2. détection de la fragmentation                     PostgreSQL   20.8 ms/cycle
- 3. détection de colonnes à indexer                   PostgreSQL   25.4 ms/cycle
- 4. signal de vie Laya (1 cycle(s) sur 7)             Laya          2.7 ms/cycle
- 5. décisions Laya (7 appel(s) sur 7 cycles)          Laya         21.7 ms/cycle
- 6. application des DDL (7 appliqué(s))               PostgreSQL   71.6 ms/cycle
+ 1. détection des index inutiles                      PostgreSQL         0.5 ms/cycle   █
+ 2. détection de la fragmentation                     PostgreSQL        20.2 ms/cycle   ███████
+ 3. détection de colonnes à indexer                   PostgreSQL        26.8 ms/cycle   █████████
+ 4. signal de vie Laya (1 cycle(s) sur 7)             Laya               2.6 ms/cycle   █
+ 5. décisions Laya (7 appel(s) sur 7 cycles)          Laya              21.8 ms/cycle   ████████
+ 6. application des DDL (7 appliqué(s))               PostgreSQL        69.7 ms/cycle   ████████████████████████
 ----------------------------------------------------------------------
- MOYENNE PAR CYCLE                                                        143 ms/cycle
+ MOYENNE PAR CYCLE                                                     141.8 ms/cycle
 ```
 
 The **engine column** marks which activity pays for the time: pure
@@ -562,6 +564,10 @@ via `lspci`).
 ./bench_profile.sh 7
 ```
 
+- The N cycles run **silently** (no per-cycle output on the screen): a
+  failed cycle is only reported as `attention : N cycle(s) en échec
+  (continuation)` right before the report — continuing is the policy either
+  way.
 - **Reset first.** The bench is only meaningful right after a demo reset:
   the analysis layers need fresh proposals to work on. On a converged demo
   (proposals already applied) the layers find nothing, so the Laya/DDL rows
